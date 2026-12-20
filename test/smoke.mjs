@@ -109,6 +109,7 @@ try {
     "app_synctex_forward",
     "app_poll_state",
     "app_open_project",
+    "app_get_tree",
     "app_save_quotes",
   ];
   for (const name of expectedAppOnly) {
@@ -139,6 +140,17 @@ try {
   });
   assert.equal(dirOpened.structuredContent?.workspaceDir, repoRoot);
   assert.equal(dirOpened.structuredContent?.workspaceTree?.type, "dir");
+
+  // 7. Verify app_get_tree returns all files when include_all: true
+  const allTree = await rpc("tools/call", {
+    name: "app_get_tree",
+    arguments: { workspace_dir: repoRoot, include_all: true },
+  });
+  assert.equal(allTree.structuredContent?.workspaceTree?.type, "dir");
+  assert.ok(
+    allTree.structuredContent?.workspaceTree?.children?.some((n) => n.name === ".gitignore"),
+    "app_get_tree(include_all: true) should include dotfiles like .gitignore"
+  );
 
   console.log("Smoke test passed:", {
     htmlBytes: htmlItem.text.length,

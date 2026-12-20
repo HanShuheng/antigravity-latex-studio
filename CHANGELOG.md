@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Support `Cmd/Ctrl + Left-Click` bidirectional SyncTeX jump in both `.tex` and PDF panes (plus `Cmd/Ctrl + Option/Alt + J` forward sync and `Cmd/Ctrl + Shift + Left-Click` Skim-style PDF reverse sync), with pointer-cursor feedback while holding `Cmd`/`Ctrl`.
-- Support opening an entire workspace folder in `open_latex_studio` / `app_open_project` and browsing `.tex`, `.bib`, style, figure, and `.pdf` files in a collapsible left-hand Workspace File Tree (`📁 目录`) that filters out LaTeX build artifacts.
+- Support opening an entire workspace folder in `open_latex_studio` / `app_open_project` and browsing `.tex`, `.bib`, style, figure, and `.pdf` files in a collapsible left-hand Workspace File Tree (`工作区`) that filters out LaTeX build artifacts.
+- Add independent 3-pane draggable splitters (`Tree | TeX | PDF`), `Cmd/Ctrl + B` / `Cmd/Ctrl + 1` sidebar collapse with a clickable left-edge expand rail, `Cmd/Ctrl + Mouse Wheel` and `Cmd/Ctrl + = / - / 0` independent zoom for `.tex` font size and PDF preview, plus 4 IntelliJ IDEA-inspired tree view modes (`Workspace Files`, `Compact Middle Folders`, `Document Structure`, `All Files`) and Locate/Expand All/Collapse All actions.
 
 ## [1.0.0] - 2026-12-20
 

@@ -11,7 +11,7 @@
       <!-- Top Toolbar -->
       <header class="toolbar">
         <div class="toolbar-left">
-          <button id="btn-toggle-tree" class="ghost-btn" title="展开/收起工作区文件树">
+          <button id="btn-toggle-tree" class="ghost-btn" title="展开/收起工作区侧边栏 (⌘B / ⌘1)">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.4H12.5A1.5 1.5 0 0 1 14 5.9v5.6A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
             <span>工作区</span>
           </button>
@@ -75,62 +75,121 @@
         <pre id="diag-log" class="diag-log hidden"></pre>
       </div>
 
-      <!-- Main Split Workspace -->
+      <!-- Main 3-Pane Split Workspace -->
       <main id="workspace" class="workspace">
-        <!-- Collapsible Workspace File Tree -->
+        <!-- Slim left rail shown when workspace tree is collapsed -->
+        <button id="tree-collapsed-rail" class="tree-collapsed-rail hidden" title="展开工作区侧边栏 (⌘B / ⌘1)">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </button>
+
+        <!-- Pane 1: Collapsible Workspace File Tree -->
         <aside id="tree-pane" class="tree-pane hidden">
           <div class="tree-header">
-            <div class="tree-header-title">
-              <span>工作区</span>
-              <svg class="tree-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+            <div class="tree-view-switcher">
+              <button id="btn-tree-view" class="tree-view-btn" title="切换工作区显示方式 (IDEA 风格)">
+                <span id="tree-view-label">工作区文件</span>
+                <svg class="tree-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+              </button>
+              <div id="tree-view-menu" class="tree-view-menu hidden">
+                <button class="tree-menu-item active" data-view="workspace">
+                  <span class="tree-menu-check">✓</span>
+                  <span class="tree-menu-text">
+                    <strong>工作区文件</strong>
+                    <small>标准目录树（过滤编译临时文件）</small>
+                  </span>
+                </button>
+                <button class="tree-menu-item" data-view="compact">
+                  <span class="tree-menu-check"></span>
+                  <span class="tree-menu-text">
+                    <strong>精简目录</strong>
+                    <small>折叠单层中间目录（IDEA Compact）</small>
+                  </span>
+                </button>
+                <button class="tree-menu-item" data-view="document">
+                  <span class="tree-menu-check"></span>
+                  <span class="tree-menu-text">
+                    <strong>文档结构</strong>
+                    <small>按主文档 \subfile / \input 逻辑树</small>
+                  </span>
+                </button>
+                <button class="tree-menu-item" data-view="all">
+                  <span class="tree-menu-check"></span>
+                  <span class="tree-menu-text">
+                    <strong>全部文件</strong>
+                    <small>含 .aux / .log / .gitignore 等全部文件</small>
+                  </span>
+                </button>
+              </div>
             </div>
             <div class="tree-header-actions">
+              <button id="btn-tree-locate" class="icon-btn" title="定位当前打开文件">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3.5"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/></svg>
+              </button>
+              <button id="btn-tree-expand-all" class="icon-btn" title="全部展开">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4-3 4 3M4 10l4 3 4-3"/></svg>
+              </button>
+              <button id="btn-tree-collapse-all" class="icon-btn" title="全部折叠">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3.5l4 3 4-3M4 12.5l4-3 4 3"/></svg>
+              </button>
               <button id="btn-tree-refresh" class="icon-btn" title="刷新工作区目录">
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 3.2v2.9h-2.9"/></svg>
               </button>
-              <button id="btn-tree-close" class="icon-btn" title="收起工作区">✕</button>
+              <button id="btn-tree-close" class="icon-btn" title="收起侧边栏 (⌘B / ⌘1)">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M6 2.5v11"/><path d="M10.5 6.2L8.5 8l2 1.8"/></svg>
+              </button>
             </div>
           </div>
           <div id="tree-content" class="tree-content"></div>
         </aside>
 
-        <!-- Left Pane: TeX Editor -->
-        <section id="tex-pane" class="pane tex-pane">
-          <div class="pane-header">
-            <div class="pane-title">
-              <span id="active-file-label" class="mono-label">未打开文件</span>
-              <span id="dirty-dot" class="dirty-dot hidden" title="有未保存修改">●</span>
-            </div>
-            <div class="pane-actions">
-              <span class="hint-text">⌘+左键跳 PDF · 划词可引用/评论</span>
-              <button id="btn-open-native" class="ghost-btn tiny" title="在 Antigravity 编辑器标签页中打开">
-                外部打开
-              </button>
-            </div>
-          </div>
-          <div id="editor-host" class="editor-host"></div>
-        </section>
+        <!-- Splitter 1: Tree | Main -->
+        <div id="resizer-tree" class="resizer hidden" title="拖拽调整工作区宽度（双击重置）"></div>
 
-        <!-- Resizer -->
-        <div id="resizer" class="resizer" title="拖拽调整左右宽度（双击重置）"></div>
+        <!-- Right 2-Pane Area: TeX | PDF -->
+        <div id="split-main" class="split-main">
+          <!-- Pane 2: TeX Editor -->
+          <section id="tex-pane" class="pane tex-pane">
+            <div class="pane-header">
+              <div class="pane-title">
+                <span id="active-file-label" class="mono-label">未打开文件</span>
+                <span id="dirty-dot" class="dirty-dot hidden" title="有未保存修改">●</span>
+              </div>
+              <div class="pane-actions">
+                <div class="font-size-group" title="调整 TeX 字号 (⌘+滚轮 / ⌘+± / ⌘+0)">
+                  <button id="btn-font-dec" class="icon-btn tiny-icon" title="缩小 TeX 字号">A−</button>
+                  <button id="btn-font-reset" class="ghost-btn tiny font-size-label" title="重置 TeX 字号 (⌘0)">12.5</button>
+                  <button id="btn-font-inc" class="icon-btn tiny-icon" title="放大 TeX 字号">A+</button>
+                </div>
+                <span class="hint-text">⌘+左键跳 PDF · ⌘+滚轮缩放</span>
+                <button id="btn-open-native" class="ghost-btn tiny" title="在 Antigravity 编辑器标签页中打开">
+                  外部打开
+                </button>
+              </div>
+            </div>
+            <div id="editor-host" class="editor-host"></div>
+          </section>
 
-        <!-- Right Pane: Live PDF Preview -->
-        <section id="pdf-pane" class="pane pdf-pane">
-          <div class="pane-header">
-            <div class="pane-title">
-              <span id="pdf-status-label" class="mono-label">PDF 实时渲染</span>
+          <!-- Splitter 2: TeX | PDF -->
+          <div id="resizer-editor" class="resizer" title="拖拽调整源码与 PDF 占比（双击重置）"></div>
+
+          <!-- Pane 3: Live PDF Preview -->
+          <section id="pdf-pane" class="pane pdf-pane">
+            <div class="pane-header">
+              <div class="pane-title">
+                <span id="pdf-status-label" class="mono-label">PDF 实时渲染</span>
+              </div>
+              <div class="pane-actions">
+                <span class="hint-text">⌘+左键/双击跳源码 · ⌘+滚轮缩放 · 划词引用/评论</span>
+              </div>
             </div>
-            <div class="pane-actions">
-              <span class="hint-text">⌘+左键 / 双击跳源码 · 划词可引用/评论</span>
+            <div id="pdf-scroll" class="pdf-scroll">
+              <div id="pdf-empty" class="empty-state">
+                <p>打开或编译 `.tex` 文件后，此处将实时渲染 PDF。</p>
+              </div>
+              <div id="pdf-pages" class="pdf-pages"></div>
             </div>
-          </div>
-          <div id="pdf-scroll" class="pdf-scroll">
-            <div id="pdf-empty" class="empty-state">
-              <p>打开或编译 `.tex` 文件后，此处将实时渲染 PDF。</p>
-            </div>
-            <div id="pdf-pages" class="pdf-pages"></div>
-          </div>
-        </section>
+          </section>
+        </div>
       </main>
 
       <!-- Bottom Pending Quotes & Comments Tray -->

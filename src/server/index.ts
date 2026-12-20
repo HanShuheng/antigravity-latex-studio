@@ -935,6 +935,36 @@ registerAppTool(
 
 registerAppTool(
   server,
+  "app_get_tree",
+  {
+    description: "Fetch workspace directory tree (filtered or all files including build artifacts).",
+    inputSchema: {
+      workspace_dir: z.string(),
+      include_all: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workspace_dir, include_all }) => {
+    const abs = resolveInputPath(workspace_dir);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Workspace directory not found: ${abs}` }],
+      };
+    }
+    const workspaceTree = buildWorkspaceTree(abs, { includeAll: Boolean(include_all) });
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: {
+        workspaceDir: abs,
+        workspaceTree,
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
   "app_save_quotes",
   {
     description: "Persist pending quotes/comments for a LaTeX project.",

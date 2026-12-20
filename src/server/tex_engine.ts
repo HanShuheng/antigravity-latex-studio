@@ -541,14 +541,18 @@ const TREE_IGNORE_EXTS = new Set([
   ".glg",
 ]);
 
-export function buildWorkspaceTree(workspaceDir: string): WorkspaceTreeNode | null {
+export function buildWorkspaceTree(
+  workspaceDir: string,
+  options?: { includeAll?: boolean }
+): WorkspaceTreeNode | null {
   const absRoot = path.resolve(workspaceDir);
   if (!fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) {
     return null;
   }
 
+  const includeAll = Boolean(options?.includeAll);
   const MAX_DEPTH = 6;
-  const MAX_NODES = 400;
+  const MAX_NODES = includeAll ? 600 : 400;
   let count = 0;
 
   function walk(dirPath: string, depth: number): WorkspaceTreeNode | null {
@@ -566,19 +570,22 @@ export function buildWorkspaceTree(workspaceDir: string): WorkspaceTreeNode | nu
     for (const entry of entries) {
       if (count >= MAX_NODES) break;
       const name = entry.name;
-      if (name.startsWith(".")) continue;
+      if (name === ".git" || name === ".DS_Store") continue;
+      if (!includeAll && name.startsWith(".")) continue;
       if (entry.isDirectory()) {
-        if (TREE_SKIP_DIRS.has(name) || name.startsWith("_minted")) continue;
+        if (TREE_SKIP_DIRS.has(name) || (!includeAll && name.startsWith("_minted"))) continue;
         if (depth >= MAX_DEPTH) continue;
         const child = walk(path.join(dirPath, name), depth + 1);
-        if (child && child.children && child.children.length > 0) {
+        if (child && child.children && (includeAll || child.children.length > 0)) {
           dirs.push(child);
         }
       } else if (entry.isFile()) {
         const lower = name.toLowerCase();
-        if (lower.endsWith(".synctex.gz") || lower.endsWith(".run.xml")) continue;
         const ext = path.extname(lower);
-        if (TREE_IGNORE_EXTS.has(ext) || !TREE_KEEP_EXTS.has(ext)) continue;
+        if (!includeAll) {
+          if (lower.endsWith(".synctex.gz") || lower.endsWith(".run.xml")) continue;
+          if (TREE_IGNORE_EXTS.has(ext) || !TREE_KEEP_EXTS.has(ext)) continue;
+        }
         const full = path.join(dirPath, name);
         count++;
         files.push({
@@ -601,7 +608,7 @@ export function buildWorkspaceTree(workspaceDir: string): WorkspaceTreeNode | nu
     });
 
     const children = [...dirs, ...files];
-    if (depth > 0 && children.length === 0) return null;
+    if (depth > 0 && !includeAll && children.length === 0) return null;
 
     count++;
     return {

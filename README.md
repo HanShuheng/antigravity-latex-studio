@@ -23,7 +23,7 @@
 
 ## Features
 
-- **Collapsible Workspace File Tree & Folder Opening**: Open an entire LaTeX project folder (either via `open_latex_studio`, the `📂` bar, or workspace auto-discovery). Browse `.tex`, `.bib`, `.cls`/`.sty`, figures, scripts, and `.pdf` outputs in the collapsible left sidebar (`工作区`), filtering out LaTeX build noise (`.aux`, `.log`, `.synctex.gz`, etc.).
+- **Collapsible Workspace File Tree (IDEA-Style View Modes)**: Open an entire LaTeX project folder (via `open_latex_studio`, the `📂` bar, or workspace auto-discovery) and toggle the sidebar anytime with `Cmd/Ctrl+B`, `Cmd/Ctrl+1`, or the left-edge rail. Switch between 4 IntelliJ IDEA-inspired views (**Workspace Files**, **Compact Middle Folders**, **Document Logical Tree**, and **All Files** including `.aux`/`.log`/`.gitignore`) plus one-click Locate Active File, Expand All, and Collapse All.
 - **Left Pane — Multi-file `.tex` Source Editor**: Powered by CodeMirror 6 with LaTeX syntax highlighting, line numbers, search, bracket matching, and auto-compile on edit pause or save (`Cmd/Ctrl+S`). Automatically discovers `\subfile`, `\input`, `\include`, and bibliography files from your root `.tex` document.
 - **Right Pane — Live Offline `pdf.js` Preview**: Self-contained single-file MCP App UI (`dist/index.html`, no external network requests) with selectable text layer, HiDPI/Retina canvas rendering, fit-width or manual zoom, and scroll-position preservation across recompiles. If a build fails, the previous valid PDF stays visible while errors appear in the diagnostics drawer.
 - **Quote & Comment Directly into Antigravity Chat**:
@@ -89,8 +89,10 @@ npm install && npm run build
 | Quote to Antigravity input | Select text in `.tex` or PDF → click **引用** |
 | Comment & send to chat | Select text in `.tex` or PDF → click **评论** → `Cmd/Ctrl + Enter` |
 | Search inside `.tex` editor | `Cmd/Ctrl + F` |
-| Close popover / diagnostics drawer | `Esc` |
-| Resize left/right split | Drag the center divider (double-click divider to reset) |
+| Close popover / diagnostics drawer / menu | `Esc` |
+| Toggle Workspace sidebar | `Cmd/Ctrl + B`, `Cmd/Ctrl + 1`, toolbar **工作区**, or left-edge expand rail |
+| Zoom `.tex` font size or PDF | `Cmd/Ctrl + Mouse Wheel` over the target pane, or `Cmd/Ctrl + = / - / 0` |
+| Resize 3-pane splitters | Drag either vertical divider (`Tree \| TeX \| PDF`); double-click divider to reset |
 
 ---
 
@@ -119,7 +121,7 @@ flowchart LR
 | `open_latex_studio` | Model + `aux_pane` | Open/refresh split-pane UI (`tex_file` file or folder, `workspace_dir`, `active_file`, `line`, `compile`, `engine` — all optional) |
 | `latex_compile` | Model | Compile root or subfile `.tex` project and return structured diagnostics + optional `chktex` lint |
 | `latex_doctor` | Model | Check TeX Live / MacTeX / Tectonic / SyncTeX / ChkTeX / `pdftoppm` and run an optional smoke test |
-| `app_*` (`9` tools) | `["app"]` only | File read/write, compile, chunked PDF fetch, SyncTeX forward/reverse, polling, project switch, quote persistence |
+| `app_*` (`10` tools) | `["app"]` only | File read/write, compile, chunked PDF fetch, SyncTeX forward/reverse, polling, project switch, directory tree, quote persistence |
 
 ### Bundled Skills
 

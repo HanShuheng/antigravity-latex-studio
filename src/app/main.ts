@@ -158,13 +158,25 @@ const el = {
   diagLog: document.getElementById("diag-log") as HTMLPreElement,
 
   workspace: document.getElementById("workspace") as HTMLElement,
+  treeCollapsedRail: document.getElementById("tree-collapsed-rail") as HTMLButtonElement,
   treePane: document.getElementById("tree-pane") as HTMLElement,
+  btnTreeView: document.getElementById("btn-tree-view") as HTMLButtonElement,
+  treeViewLabel: document.getElementById("tree-view-label") as HTMLSpanElement,
+  treeViewMenu: document.getElementById("tree-view-menu") as HTMLDivElement,
+  btnTreeLocate: document.getElementById("btn-tree-locate") as HTMLButtonElement,
+  btnTreeExpandAll: document.getElementById("btn-tree-expand-all") as HTMLButtonElement,
+  btnTreeCollapseAll: document.getElementById("btn-tree-collapse-all") as HTMLButtonElement,
   btnTreeRefresh: document.getElementById("btn-tree-refresh") as HTMLButtonElement,
   btnTreeClose: document.getElementById("btn-tree-close") as HTMLButtonElement,
   treeContent: document.getElementById("tree-content") as HTMLDivElement,
+  resizerTree: document.getElementById("resizer-tree") as HTMLDivElement,
+  splitMain: document.getElementById("split-main") as HTMLDivElement,
   texPane: document.getElementById("tex-pane") as HTMLElement,
-  resizer: document.getElementById("resizer") as HTMLDivElement,
+  resizerEditor: document.getElementById("resizer-editor") as HTMLDivElement,
   pdfPane: document.getElementById("pdf-pane") as HTMLElement,
+  btnFontDec: document.getElementById("btn-font-dec") as HTMLButtonElement,
+  btnFontReset: document.getElementById("btn-font-reset") as HTMLButtonElement,
+  btnFontInc: document.getElementById("btn-font-inc") as HTMLButtonElement,
   activeFileLabel: document.getElementById("active-file-label") as HTMLSpanElement,
   dirtyDot: document.getElementById("dirty-dot") as HTMLSpanElement,
   btnOpenNative: document.getElementById("btn-open-native") as HTMLButtonElement,
@@ -196,13 +208,21 @@ const el = {
   toast: document.getElementById("toast") as HTMLDivElement,
 };
 
+type TreeViewMode = "workspace" | "compact" | "document" | "all";
+
 // App state
 const state = {
   workspaceDir: null as string | null,
   workspaceTree: null as WorkspaceTreeNode | null,
+  allFilesTree: null as WorkspaceTreeNode | null,
+  treeViewMode: "workspace" as TreeViewMode,
   expandedDirs: new Set<string>(),
   treeVisible: false,
   treeInitialized: false,
+  treeWidthPx: 224,
+  texSplitPct: 48,
+  editorFontSize: 12.5,
+  lastActivePane: "tex" as "tex" | "pdf",
   rootFile: null as string | null,
   activeFile: null as string | null,
   activeFileMtimeMs: null as number | null,
@@ -238,6 +258,7 @@ const state = {
 
   // Timers
   autoCompileTimer: null as number | null,
+  pdfWheelTimer: null as number | null,
   syncClearTimer: null as number | null,
   toastTimer: null as number | null,
   suppressEditorChange: false,
@@ -449,13 +470,72 @@ async function openEditorFile(filePath: string, jumpLine?: number | null, preser
 }
 
 const EDITABLE_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
-const READABLE_SCRIPT_EXTS = new Set([".py", ".sh", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".csv"]);
+const BINARY_ASSET_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".svg",
+  ".eps",
+  ".xdv",
+  ".dvi",
+  ".gz",
+  ".zip",
+  ".ico",
+  ".woff",
+  ".woff2",
+]);
 
 function isEditableFile(filePath: string | null): boolean {
   if (!filePath) return false;
   const dot = filePath.lastIndexOf(".");
   if (dot < 0) return false;
   return EDITABLE_EXTS.has(filePath.slice(dot).toLowerCase());
+}
+
+function isBinaryAsset(node: WorkspaceTreeNode): boolean {
+  const lower = node.name.toLowerCase();
+  if (lower.endsWith(".synctex.gz")) return true;
+  return Boolean(node.ext && BINARY_ASSET_EXTS.has(node.ext));
+}
+
+function setEditorFontSize(size: number, showFeedback = true) {
+  const clamped = Math.max(9, Math.min(24, Math.round(size * 2) / 2));
+  state.editorFontSize = clamped;
+  el.editorHost.style.setProperty("--editor-font-size", `${clamped}px`);
+  el.btnFontReset.textContent = Number.isInteger(clamped) ? String(clamped) : clamped.toFixed(1);
+  if (showFeedback) {
+    showToast(`TeX 字号: ${clamped}px`, 1100);
+  }
+}
+
+function zoomPdfByFactor(factor: number, immediate = true) {
+  if (!state.pdfBytes) return;
+  state.zoomMode = "manual";
+  state.manualScale = Math.max(0.45, Math.min(3.2, Number((state.currentScale * factor).toFixed(2))));
+  state.currentScale = state.manualScale;
+  updateZoomLabel();
+  if (state.pdfWheelTimer) {
+    window.clearTimeout(state.pdfWheelTimer);
+    state.pdfWheelTimer = null;
+  }
+  if (immediate) {
+    void renderPdfBytes(state.pdfBytes, true);
+  } else {
+    state.pdfWheelTimer = window.setTimeout(() => {
+      state.pdfWheelTimer = null;
+      if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+    }, 85);
+  }
+}
+
+function resetPdfZoom() {
+  state.zoomMode = "fit";
+  if (state.pdfWheelTimer) {
+    window.clearTimeout(state.pdfWheelTimer);
+    state.pdfWheelTimer = null;
+  }
+  if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+  showToast("PDF: 自适应宽度", 1100);
 }
 
 async function saveActiveFile(): Promise<boolean> {
@@ -1137,24 +1217,192 @@ function hasNestedSubdirs(node: WorkspaceTreeNode | null): boolean {
   return Boolean(node?.children?.some((c) => c.type === "dir"));
 }
 
-function expandAncestors(targetPath: string | null) {
-  if (!targetPath || !state.workspaceTree) return;
-  const rootPath = state.workspaceTree.path;
-  state.expandedDirs.add(rootPath);
-  if (!targetPath.startsWith(rootPath + "/")) return;
-  const rel = targetPath.slice(rootPath.length + 1);
-  const parts = rel.split("/");
-  let cur = rootPath;
-  for (let i = 0; i < parts.length - 1; i++) {
-    cur = `${cur}/${parts[i]}`;
-    state.expandedDirs.add(cur);
+function expandAncestorsInTree(tree: WorkspaceTreeNode | null, targetPath: string | null) {
+  if (!tree) return;
+  state.expandedDirs.add(tree.path);
+  if (!targetPath) return;
+
+  function dfs(node: WorkspaceTreeNode): boolean {
+    if (node.type === "file") {
+      return node.path === targetPath;
+    }
+    let found = false;
+    for (const child of node.children ?? []) {
+      if (dfs(child)) found = true;
+    }
+    if (found) {
+      state.expandedDirs.add(node.path);
+    }
+    return found;
   }
+
+  dfs(tree);
+}
+
+function expandAncestors(targetPath: string | null) {
+  expandAncestorsInTree(state.workspaceTree, targetPath);
+  expandAncestorsInTree(getActiveTreeRoot(), targetPath);
+}
+
+function collectDirPaths(node: WorkspaceTreeNode | null, out: string[] = []): string[] {
+  if (!node) return out;
+  if (node.type === "dir") {
+    out.push(node.path);
+    for (const child of node.children ?? []) {
+      collectDirPaths(child, out);
+    }
+  }
+  return out;
+}
+
+function compactWorkspaceTree(node: WorkspaceTreeNode): WorkspaceTreeNode {
+  if (node.type !== "dir") return node;
+  let compactedChildren = (node.children ?? []).map(compactWorkspaceTree);
+
+  const flattenSingleChildDirs = (cur: WorkspaceTreeNode): WorkspaceTreeNode => {
+    let curNode = cur;
+    while (
+      curNode.type === "dir" &&
+      curNode.children &&
+      curNode.children.length === 1 &&
+      curNode.children[0].type === "dir"
+    ) {
+      const only = curNode.children[0];
+      curNode = {
+        ...only,
+        name: `${curNode.name} / ${only.name}`,
+      };
+    }
+    return curNode;
+  };
+
+  compactedChildren = compactedChildren.map((c) => (c.type === "dir" ? flattenSingleChildDirs(c) : c));
+  return {
+    ...node,
+    children: compactedChildren,
+  };
+}
+
+function buildDocumentLogicTree(projectFiles: ProjectFileItem[], rootFile: string | null): WorkspaceTreeNode | null {
+  if (!rootFile || projectFiles.length === 0) return null;
+  const slashIdx = rootFile.lastIndexOf("/");
+  const rootDir = slashIdx >= 0 ? rootFile.slice(0, slashIdx) : ".";
+  const rootName = rootDir.split("/").filter(Boolean).pop() || "Document";
+
+  const rootNode: WorkspaceTreeNode = {
+    name: `${rootName} (文档引用树)`,
+    path: rootDir,
+    relPath: ".",
+    type: "dir",
+    children: [],
+  };
+
+  const dirMap = new Map<string, WorkspaceTreeNode>([[".", rootNode]]);
+  const ensureDir = (relDir: string): WorkspaceTreeNode => {
+    if (!relDir || relDir === ".") return rootNode;
+    const existing = dirMap.get(relDir);
+    if (existing) return existing;
+    const parts = relDir.split("/").filter(Boolean);
+    let curParent = rootNode;
+    let accRel = "";
+    for (const part of parts) {
+      accRel = accRel ? `${accRel}/${part}` : part;
+      let next = dirMap.get(accRel);
+      if (!next) {
+        next = {
+          name: part,
+          path: `${rootDir}/${accRel}`,
+          relPath: accRel,
+          type: "dir",
+          children: [],
+        };
+        curParent.children!.push(next);
+        dirMap.set(accRel, next);
+      }
+      curParent = next;
+    }
+    return curParent;
+  };
+
+  for (const item of projectFiles) {
+    const cleanRel = item.relPath.replace(/^\.\//, "");
+    const parts = cleanRel.split("/");
+    const fileName = parts.pop() || cleanRel;
+    const relDir = parts.join("/") || ".";
+    const parent = ensureDir(relDir);
+    const dot = fileName.lastIndexOf(".");
+    const ext = dot >= 0 ? fileName.slice(dot).toLowerCase() : "";
+    parent.children!.push({
+      name: fileName,
+      path: item.path,
+      relPath: cleanRel,
+      type: "file",
+      ext,
+      editable: EDITABLE_EXTS.has(ext),
+    });
+  }
+
+  return rootNode;
+}
+
+function getActiveTreeRoot(): WorkspaceTreeNode | null {
+  switch (state.treeViewMode) {
+    case "compact":
+      return state.workspaceTree ? compactWorkspaceTree(state.workspaceTree) : null;
+    case "document":
+      return buildDocumentLogicTree(state.projectFiles, state.rootFile) ?? state.workspaceTree;
+    case "all":
+      return state.allFilesTree ?? state.workspaceTree;
+    case "workspace":
+    default:
+      return state.workspaceTree;
+  }
+}
+
+const TREE_VIEW_LABELS: Record<TreeViewMode, string> = {
+  workspace: "工作区文件",
+  compact: "精简目录",
+  document: "文档结构",
+  all: "全部文件",
+};
+
+async function switchTreeViewMode(mode: TreeViewMode) {
+  state.treeViewMode = mode;
+  el.treeViewLabel.textContent = TREE_VIEW_LABELS[mode];
+  for (const item of Array.from(el.treeViewMenu.querySelectorAll(".tree-menu-item")) as HTMLButtonElement[]) {
+    const active = item.dataset.view === mode;
+    item.classList.toggle("active", active);
+    const check = item.querySelector(".tree-menu-check");
+    if (check) check.textContent = active ? "✓" : "";
+  }
+  el.treeViewMenu.classList.add("hidden");
+
+  if (mode === "all" && state.workspaceDir && !state.allFilesTree) {
+    try {
+      const res = await callTool<{ workspaceTree: WorkspaceTreeNode | null }>("app_get_tree", {
+        workspace_dir: state.workspaceDir,
+        include_all: true,
+      });
+      state.allFilesTree = res.workspaceTree;
+    } catch (err) {
+      showToast(`加载全部文件失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const root = getActiveTreeRoot();
+  expandAncestorsInTree(root, state.activeFile);
+  renderWorkspaceTree();
 }
 
 function setTreeVisible(visible: boolean) {
   state.treeVisible = visible;
   el.treePane.classList.toggle("hidden", !visible);
+  el.resizerTree.classList.toggle("hidden", !visible);
+  el.treeCollapsedRail.classList.toggle("hidden", visible || !state.workspaceTree);
   el.btnToggleTree.style.borderColor = visible ? "var(--accent)" : "";
+  if (visible) {
+    el.treePane.style.width = `${state.treeWidthPx}px`;
+  }
   if (state.zoomMode === "fit" && state.pdfBytes) {
     window.setTimeout(() => {
       if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
@@ -1217,7 +1465,7 @@ function createTreeIcon(node: WorkspaceTreeNode): HTMLElement {
 
 function renderWorkspaceTree() {
   el.treeContent.innerHTML = "";
-  const root = state.workspaceTree;
+  const root = getActiveTreeRoot();
   if (!root) return;
 
   const renderNode = (node: WorkspaceTreeNode, container: HTMLElement, isRoot = false) => {
@@ -1257,8 +1505,8 @@ function renderWorkspaceTree() {
 
     const isActive = node.path === state.activeFile || node.path === state.pdfPath;
     if (isActive) row.classList.add("active");
-    const isScript = Boolean(node.ext && READABLE_SCRIPT_EXTS.has(node.ext));
-    if (!node.editable && !isScript && node.ext !== ".pdf") row.classList.add("muted");
+    const isBinary = isBinaryAsset(node);
+    if (!node.editable && node.ext !== ".pdf") row.classList.add("muted");
 
     const icon = createTreeIcon(node);
     const name = document.createElement("span");
@@ -1282,7 +1530,7 @@ function renderWorkspaceTree() {
         showToast(`已预览 ${node.name}`, 1600);
         return;
       }
-      if (node.editable || isScript) {
+      if (!isBinary) {
         if (node.ext === ".tex" && !state.projectFiles.some((f) => f.path === node.path)) {
           void switchProject(node.path, state.workspaceDir ?? undefined);
           return;
@@ -1290,7 +1538,7 @@ function renderWorkspaceTree() {
         void openEditorFile(node.path);
         return;
       }
-      showToast(`${node.name} 为图片资源，可直接点击 PDF 预览或外部查看`, 2000);
+      showToast(`${node.name} 为二进制/图片资源，请点击 PDF 预览或外部查看`, 2000);
     });
 
     container.appendChild(row);
@@ -1342,6 +1590,9 @@ async function applyStudioPayload(payload: StudioPayload) {
   renderDiscoveredRoots();
 
   if (payload.workspaceDir !== undefined) {
+    if (state.workspaceDir !== payload.workspaceDir) {
+      state.allFilesTree = null;
+    }
     state.workspaceDir = payload.workspaceDir;
   }
   if (payload.workspaceTree !== undefined) {
@@ -1356,7 +1607,11 @@ async function applyStudioPayload(payload: StudioPayload) {
       state.treeInitialized = true;
       if (hasNestedSubdirs(state.workspaceTree) || !payload.rootFile) {
         setTreeVisible(true);
+      } else {
+        setTreeVisible(false);
       }
+    } else {
+      el.treeCollapsedRail.classList.toggle("hidden", state.treeVisible);
     }
     renderWorkspaceTree();
   }
@@ -1421,13 +1676,91 @@ async function switchProject(texOrDirPath: string, workspaceDir?: string) {
 }
 
 function wireEvents() {
-  // Workspace tree toggle/refresh
+  // Workspace tree toggle, rail, view modes, and IDEA toolbar actions
   el.btnToggleTree.addEventListener("click", () => setTreeVisible(!state.treeVisible));
+  el.treeCollapsedRail.addEventListener("click", () => setTreeVisible(true));
   el.btnTreeClose.addEventListener("click", () => setTreeVisible(false));
-  el.btnTreeRefresh.addEventListener("click", () => {
+  el.btnTreeRefresh.addEventListener("click", async () => {
+    state.allFilesTree = null;
     const target = state.activeFile || state.workspaceDir;
-    if (target) void switchProject(target, state.workspaceDir ?? undefined);
+    if (target) {
+      await switchProject(target, state.workspaceDir ?? undefined);
+      if (state.treeViewMode === "all") {
+        await switchTreeViewMode("all");
+      }
+    }
   });
+  el.btnTreeLocate.addEventListener("click", () => {
+    if (!state.activeFile) return;
+    expandAncestors(state.activeFile);
+    renderWorkspaceTree();
+    const activeRow = el.treeContent.querySelector(".tree-row.active") as HTMLElement | null;
+    activeRow?.scrollIntoView({ block: "center", behavior: "smooth" });
+  });
+  el.btnTreeExpandAll.addEventListener("click", () => {
+    const root = getActiveTreeRoot();
+    for (const dirPath of collectDirPaths(root)) {
+      state.expandedDirs.add(dirPath);
+    }
+    renderWorkspaceTree();
+  });
+  el.btnTreeCollapseAll.addEventListener("click", () => {
+    const root = getActiveTreeRoot();
+    state.expandedDirs.clear();
+    if (root) state.expandedDirs.add(root.path);
+    renderWorkspaceTree();
+  });
+  el.btnTreeView.addEventListener("click", (e) => {
+    e.stopPropagation();
+    el.treeViewMenu.classList.toggle("hidden");
+  });
+  for (const item of Array.from(el.treeViewMenu.querySelectorAll(".tree-menu-item")) as HTMLButtonElement[]) {
+    item.addEventListener("click", () => {
+      const mode = (item.dataset.view as TreeViewMode) || "workspace";
+      void switchTreeViewMode(mode);
+    });
+  }
+
+  // Track which pane user is interacting with for Cmd+= / - / 0
+  for (const evt of ["mouseenter", "mousedown", "focusin"] as const) {
+    el.texPane.addEventListener(evt, () => {
+      state.lastActivePane = "tex";
+    });
+    el.pdfPane.addEventListener(evt, () => {
+      state.lastActivePane = "pdf";
+    });
+  }
+
+  // TeX font-size buttons & Cmd/Ctrl + Wheel zoom
+  el.btnFontDec.addEventListener("click", () => setEditorFontSize(state.editorFontSize - 1));
+  el.btnFontReset.addEventListener("click", () => setEditorFontSize(12.5));
+  el.btnFontInc.addEventListener("click", () => setEditorFontSize(state.editorFontSize + 1));
+
+  el.editorHost.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        state.lastActivePane = "tex";
+        const delta = e.deltaY < 0 ? 1 : -1;
+        setEditorFontSize(state.editorFontSize + delta, false);
+      }
+    },
+    { passive: false }
+  );
+
+  el.pdfScroll.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        state.lastActivePane = "pdf";
+        const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+        zoomPdfByFactor(factor, false);
+      }
+    },
+    { passive: false }
+  );
 
   // File switch
   el.fileSelect.addEventListener("change", () => {
@@ -1486,53 +1819,72 @@ function wireEvents() {
   });
 
   // PDF Zoom controls
-  el.btnZoomIn.addEventListener("click", () => {
-    state.zoomMode = "manual";
-    state.manualScale = Math.min(2.6, Number((state.currentScale * 1.15).toFixed(2)));
-    if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
-  });
-  el.btnZoomOut.addEventListener("click", () => {
-    state.zoomMode = "manual";
-    state.manualScale = Math.max(0.5, Number((state.currentScale / 1.15).toFixed(2)));
-    if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
-  });
-  el.btnZoomFit.addEventListener("click", () => {
-    state.zoomMode = "fit";
-    if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
-  });
+  el.btnZoomIn.addEventListener("click", () => zoomPdfByFactor(1.15, true));
+  el.btnZoomOut.addEventListener("click", () => zoomPdfByFactor(1 / 1.15, true));
+  el.btnZoomFit.addEventListener("click", () => resetPdfZoom());
 
   // Track PDF scroll page indicator
   el.pdfScroll.addEventListener("scroll", () => {
     updateCurrentPageIndicator();
   });
 
-  // Resizable split pane
-  let dragging = false;
-  el.resizer.addEventListener("mousedown", (e) => {
-    dragging = true;
-    el.resizer.classList.add("dragging");
+  // 3-Pane independent resizable splitters (Tree | TeX | PDF)
+  let activeResizer: "tree" | "editor" | null = null;
+  const finishResizing = () => {
+    if (!activeResizer) return;
+    activeResizer = null;
+    el.resizerTree.classList.remove("dragging");
+    el.resizerEditor.classList.remove("dragging");
+    document.body.classList.remove("is-resizing");
+    if (state.zoomMode === "fit" && state.pdfBytes) {
+      void renderPdfBytes(state.pdfBytes, true);
+    }
+  };
+
+  el.resizerTree.addEventListener("mousedown", (e) => {
+    activeResizer = "tree";
+    el.resizerTree.classList.add("dragging");
+    document.body.classList.add("is-resizing");
     e.preventDefault();
   });
+  el.resizerTree.addEventListener("dblclick", () => {
+    state.treeWidthPx = 224;
+    el.treePane.style.width = "224px";
+    if (state.zoomMode === "fit" && state.pdfBytes) {
+      void renderPdfBytes(state.pdfBytes, true);
+    }
+  });
+
+  el.resizerEditor.addEventListener("mousedown", (e) => {
+    activeResizer = "editor";
+    el.resizerEditor.classList.add("dragging");
+    document.body.classList.add("is-resizing");
+    e.preventDefault();
+  });
+  el.resizerEditor.addEventListener("dblclick", () => {
+    state.texSplitPct = 48;
+    el.texPane.style.flex = "0 0 48%";
+    if (state.zoomMode === "fit" && state.pdfBytes) {
+      void renderPdfBytes(state.pdfBytes, true);
+    }
+  });
+
   window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    const rect = el.workspace.getBoundingClientRect();
-    const pct = Math.max(22, Math.min(78, ((e.clientX - rect.left) / rect.width) * 100));
-    el.texPane.style.width = `${pct}%`;
-  });
-  window.addEventListener("mouseup", () => {
-    if (!dragging) return;
-    dragging = false;
-    el.resizer.classList.remove("dragging");
-    if (state.zoomMode === "fit" && state.pdfBytes) {
-      void renderPdfBytes(state.pdfBytes, true);
+    if (!activeResizer) return;
+    if (activeResizer === "tree") {
+      const rect = el.workspace.getBoundingClientRect();
+      const widthPx = Math.max(150, Math.min(440, e.clientX - rect.left));
+      state.treeWidthPx = Math.round(widthPx);
+      el.treePane.style.width = `${state.treeWidthPx}px`;
+    } else {
+      const rect = el.splitMain.getBoundingClientRect();
+      const pct = Math.max(18, Math.min(82, ((e.clientX - rect.left) / rect.width) * 100));
+      state.texSplitPct = Number(pct.toFixed(2));
+      el.texPane.style.flex = `0 0 ${state.texSplitPct}%`;
     }
   });
-  el.resizer.addEventListener("dblclick", () => {
-    el.texPane.style.width = "47%";
-    if (state.zoomMode === "fit" && state.pdfBytes) {
-      void renderPdfBytes(state.pdfBytes, true);
-    }
-  });
+  window.addEventListener("mouseup", finishResizing);
+  window.addEventListener("blur", finishResizing);
 
   // Left .tex selection -> Floating Quote/Comment Popover
   const handleTexSelection = () => {
@@ -1726,22 +2078,60 @@ function wireEvents() {
     showToast("已发送全部引用/评论到 Antigravity 对话");
   });
 
-  // Dismiss popover when clicking outside
+  // Dismiss popover & tree menu when clicking outside
   document.addEventListener("mousedown", (e) => {
     const t = e.target as HTMLElement | null;
     if (!t) return;
     if (!el.popover.classList.contains("hidden") && !el.popover.contains(t)) {
       hidePopover();
     }
+    if (
+      !el.treeViewMenu.classList.contains("hidden") &&
+      !el.treeViewMenu.contains(t) &&
+      !el.btnTreeView.contains(t)
+    ) {
+      el.treeViewMenu.classList.add("hidden");
+    }
   });
 
-  // Modifier-key cursor feedback & Escape closes popover/drawers
+  // Modifier-key cursor feedback, zoom/sidebar shortcuts & Escape
   window.addEventListener("keydown", (e) => {
     if (e.key === "Meta" || e.key === "Control") {
       document.body.classList.add("mod-key-held");
-    } else if (e.key === "Escape") {
+      return;
+    }
+    if (e.key === "Escape") {
       hidePopover();
       el.diagDrawer.classList.add("hidden");
+      el.treeViewMenu.classList.add("hidden");
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        if (state.lastActivePane === "tex") {
+          setEditorFontSize(state.editorFontSize + 1);
+        } else {
+          zoomPdfByFactor(1.15, true);
+        }
+      } else if (e.key === "-" && !e.shiftKey) {
+        e.preventDefault();
+        if (state.lastActivePane === "tex") {
+          setEditorFontSize(state.editorFontSize - 1);
+        } else {
+          zoomPdfByFactor(1 / 1.15, true);
+        }
+      } else if (e.key === "0" && !e.shiftKey) {
+        e.preventDefault();
+        if (state.lastActivePane === "tex") {
+          setEditorFontSize(12.5);
+        } else {
+          resetPdfZoom();
+        }
+      } else if ((e.key.toLowerCase() === "b" || e.key === "1") && !e.shiftKey) {
+        e.preventDefault();
+        setTreeVisible(!state.treeVisible);
+      }
     }
   });
   window.addEventListener("keyup", (e) => {
