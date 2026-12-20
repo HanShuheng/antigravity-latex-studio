@@ -82,7 +82,16 @@ const DOC_CLASS_RE = /\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/;
 const REF_FILE_RE = /\\(subfile|input|include|addbibresource|bibliography)\s*\{([^}]+)\}/g;
 const XELATEX_HINT_RE = /\\usepackage(?:\s*\[[^\]]*\])?\s*\{[^}]*\b(fontspec|xeCJK|ctex|polyglossia)\b/;
 
-export function buildTexSearchPath(): string {
+const CACHE_TTL_MS = 60_000;
+let cachedSearchPath: { value: string; ts: number } | null = null;
+const whichCache = new Map<string, { value: string | null; ts: number }>();
+
+export function buildTexSearchPath(forceRefresh = false): string {
+  const now = Date.now();
+  if (!forceRefresh && cachedSearchPath && now - cachedSearchPath.ts < CACHE_TTL_MS) {
+    return cachedSearchPath.value;
+  }
+
   const candidates: string[] = [
     "/Library/TeX/texbin",
     "/opt/homebrew/bin",
@@ -143,21 +152,35 @@ export function buildTexSearchPath(): string {
       valid.push(norm);
     }
   }
-  return valid.join(path.delimiter);
+  const value = valid.join(path.delimiter);
+  cachedSearchPath = { value, ts: now };
+  return value;
 }
 
 export function whichInPath(cmd: string, searchPath: string): string | null {
+  const cacheKey = `${searchPath}\0${cmd}`;
+  const now = Date.now();
+  const cached = whichCache.get(cacheKey);
+  if (cached && now - cached.ts < CACHE_TTL_MS) {
+    return cached.value;
+  }
+
+  let resolved: string | null = null;
   for (const dir of searchPath.split(path.delimiter)) {
     const full = path.join(dir, cmd);
     try {
       fs.accessSync(full, fs.constants.X_OK);
       const stat = fs.statSync(full);
-      if (stat.isFile()) return full;
+      if (stat.isFile()) {
+        resolved = full;
+        break;
+      }
     } catch {
       // keep searching
     }
   }
-  return null;
+  whichCache.set(cacheKey, { value: resolved, ts: now });
+  return resolved;
 }
 
 async function getToolVersion(tool: string, binPath: string, searchPath: string): Promise<string | null> {
@@ -180,7 +203,8 @@ async function getToolVersion(tool: string, binPath: string, searchPath: string)
 }
 
 export async function detectTeXEnvironment(runSmokeTest = false): Promise<TexEnvironmentInfo> {
-  const searchPath = buildTexSearchPath();
+  whichCache.clear();
+  const searchPath = buildTexSearchPath(true);
   const toolNames = [
     "latexmk",
     "xelatex",
@@ -288,12 +312,27 @@ function readTexSafe(filePath: string): string {
   }
 }
 
+function readTexHeadSafe(filePath: string, maxBytes = 16384): string {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+      return buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
 export function resolveTexRoot(inputTexFile: string): string {
   const abs = path.resolve(inputTexFile);
   if (!fs.existsSync(abs)) return abs;
 
-  const text = readTexSafe(abs);
-  const topLines = text.split(/\r?\n/).slice(0, 30);
+  const head = readTexHeadSafe(abs, 16384);
+  const topLines = head.split(/\r?\n/).slice(0, 30);
 
   // 1. % !TEX root = ...
   for (const line of topLines) {
@@ -307,7 +346,7 @@ export function resolveTexRoot(inputTexFile: string): string {
   }
 
   // 2. \documentclass[../../main_en.tex]{subfiles}
-  const subfileMatch = SUBFILES_CLASS_RE.exec(text.slice(0, 2000));
+  const subfileMatch = SUBFILES_CLASS_RE.exec(head.slice(0, 2000));
   if (subfileMatch) {
     let rawRoot = subfileMatch[1].trim();
     if (!rawRoot.endsWith(".tex")) rawRoot += ".tex";
@@ -318,7 +357,16 @@ export function resolveTexRoot(inputTexFile: string): string {
   }
 
   // 3. Own \documentclass (non-subfiles)
-  const docClassMatch = DOC_CLASS_RE.exec(text);
+  let docClassMatch = DOC_CLASS_RE.exec(head);
+  if (!docClassMatch) {
+    try {
+      if (fs.statSync(abs).size > 16384) {
+        docClassMatch = DOC_CLASS_RE.exec(readTexSafe(abs));
+      }
+    } catch {
+      // ignore
+    }
+  }
   if (docClassMatch && docClassMatch[1].trim() !== "subfiles") {
     return abs;
   }
@@ -335,7 +383,7 @@ export function resolveTexRoot(inputTexFile: string): string {
       for (const name of prioritized) {
         const cand = path.join(curDir, name);
         if (cand === abs) continue;
-        const t = readTexSafe(cand);
+        const t = readTexHeadSafe(cand, 8192);
         const dc = DOC_CLASS_RE.exec(t);
         if (dc && dc[1].trim() !== "subfiles") {
           return cand;
@@ -415,9 +463,12 @@ export function discoverProjectFiles(rootFile: string): ProjectFileItem[] {
   return ordered;
 }
 
-export function detectPreferredEngine(rootFile: string): "xelatex" | "pdflatex" | "lualatex" | "tectonic" {
+export function detectPreferredEngine(
+  rootFile: string,
+  precomputedFiles?: ProjectFileItem[]
+): "xelatex" | "pdflatex" | "lualatex" | "tectonic" {
   const absRoot = path.resolve(rootFile);
-  const rootText = readTexSafe(absRoot);
+  const rootText = readTexHeadSafe(absRoot, 16384);
 
   // 1. % !TEX program = ...
   for (const line of rootText.split(/\r?\n/).slice(0, 25)) {
@@ -432,9 +483,9 @@ export function detectPreferredEngine(rootFile: string): "xelatex" | "pdflatex" 
   }
 
   // 2. Check root + immediate preamble inputs for xelatex-only packages
-  const filesToScan = discoverProjectFiles(absRoot).slice(0, 6);
+  const filesToScan = (precomputedFiles ?? discoverProjectFiles(absRoot)).slice(0, 6);
   for (const f of filesToScan) {
-    const content = readTexSafe(f.path);
+    const content = readTexHeadSafe(f.path, 16384);
     if (XELATEX_HINT_RE.test(content)) {
       return "xelatex";
     }
@@ -465,7 +516,7 @@ export function discoverRootTexFiles(directories: string[]): Array<{ path: strin
         const resolved = path.resolve(full);
         if (seen.has(resolved)) continue;
         seen.add(resolved);
-        const head = readTexSafe(resolved).slice(0, 4000);
+        const head = readTexHeadSafe(resolved, 4096);
         const dc = DOC_CLASS_RE.exec(head);
         if (dc && dc[1].trim() !== "subfiles") {
           const stat = fs.statSync(resolved);
@@ -795,12 +846,17 @@ function runCommandStreaming(
 ): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
     const MAX_OUT = 250_000;
+    let chunks: string[] = [];
+    let totalLen = 0;
     const append = (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-      if (output.length > MAX_OUT) {
-        output = output.slice(-MAX_OUT);
+      const str = chunk.toString("utf8");
+      chunks.push(str);
+      totalLen += str.length;
+      if (totalLen > MAX_OUT * 1.5) {
+        const joined = chunks.join("").slice(-MAX_OUT);
+        chunks = [joined];
+        totalLen = joined.length;
       }
     };
     child.stdout.on("data", append);
@@ -814,6 +870,8 @@ function runCommandStreaming(
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      let output = chunks.join("");
+      if (output.length > MAX_OUT) output = output.slice(-MAX_OUT);
       if (timedOut) {
         output += "\n[LaTeX Studio] Compilation timed out after 120s.\n";
       }

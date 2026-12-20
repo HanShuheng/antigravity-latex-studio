@@ -4,21 +4,36 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, Decoration, type DecorationSet } from "@codemirror/view";
+import {
+  Decoration,
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+  type DecorationSet,
+} from "@codemirror/view";
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
 import { bracketMatching } from "@codemirror/language";
 import * as pdfjsLib from "pdfjs-dist/build/pdf.min.mjs";
 import * as pdfjsWorker from "pdfjs-dist/build/pdf.worker.min.mjs";
 import { z } from "zod";
 import { latexHighlightStyle, latexStreamLanguage } from "./latex_lang";
+import {
+  createTranslator,
+  detectInitialLocale,
+  IS_MAC,
+  MOD_LABEL,
+  resolveLocale,
+  saveLocalePreference,
+  type I18nKey,
+  type Locale,
+} from "./i18n";
 
 // Run PDF.js worker in-thread so it works under strict single-file MCP App CSP (no blob:/external worker)
 (globalThis as unknown as { pdfjsWorker: unknown }).pdfjsWorker = pdfjsWorker;
-
-const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl+";
 
 function isPrimaryMod(e: { metaKey: boolean; ctrlKey: boolean }): boolean {
   return IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -117,6 +132,33 @@ interface PendingSelection {
   anchorY: number;
 }
 
+interface PageSlot {
+  pageNum: number;
+  wrapper: HTMLDivElement;
+  canvas: HTMLCanvasElement;
+  textLayerDiv: HTMLDivElement;
+  hlLayer: HTMLDivElement;
+  baseWidth: number;
+  baseHeight: number;
+  widthPx: number;
+  heightPx: number;
+  topPx: number;
+  renderedScale: number;
+  textScale: number;
+  textLayer: pdfjsLib.TextLayer | null;
+  pdfPage: pdfjsLib.PDFPageProxy | null;
+  lastUsedAt: number;
+}
+
+// PDF layout & memory budget constants (must match styles.css)
+const PDF_PAD_TOP = 14;
+const PDF_PAD_BOTTOM = 32;
+const PDF_PAD_X = 24;
+const PDF_PAGE_GAP = 12;
+const MAX_RENDERED_PAGES = 8;
+const MAX_CANVAS_PIXELS = 4_500_000;
+const PDF_ZOOM_COMMIT_DEBOUNCE_MS = 200;
+
 // CodeMirror SyncTeX highlight effect
 const setSyncLineEffect = StateEffect.define<number | null>();
 const syncLineField = StateField.define<DecorationSet>({
@@ -142,15 +184,22 @@ const el = {
   btnToggleTree: document.getElementById("btn-toggle-tree") as HTMLButtonElement,
   treeIconOpen: document.getElementById("tree-icon-open") as unknown as SVGSVGElement,
   treeIconClosed: document.getElementById("tree-icon-closed") as unknown as SVGSVGElement,
-  fileSelect: document.getElementById("file-select") as HTMLSelectElement,
   btnOpenPath: document.getElementById("btn-open-path") as HTMLButtonElement,
+  projectChipLabel: document.getElementById("project-chip-label") as HTMLSpanElement,
   engineSelect: document.getElementById("engine-select") as HTMLSelectElement,
   btnCompile: document.getElementById("btn-compile") as HTMLButtonElement,
   compileSpinner: document.getElementById("compile-spinner") as HTMLSpanElement,
+  compileIcon: document.getElementById("compile-icon") as unknown as SVGSVGElement,
   compileLabel: document.getElementById("compile-label") as HTMLSpanElement,
   chkAutocompile: document.getElementById("chk-autocompile") as HTMLInputElement,
-  btnForwardSync: document.getElementById("btn-forward-sync") as HTMLButtonElement,
   btnDiagBadge: document.getElementById("btn-diag-badge") as HTMLButtonElement,
+  btnLang: document.getElementById("btn-lang") as HTMLButtonElement,
+  btnShortcuts: document.getElementById("btn-shortcuts") as HTMLButtonElement,
+  shortcutsPopover: document.getElementById("shortcuts-popover") as HTMLDivElement,
+  shortcutsList: document.getElementById("shortcuts-list") as HTMLDivElement,
+
+  fileSelect: document.getElementById("file-select") as HTMLSelectElement,
+  btnForwardSync: document.getElementById("btn-forward-sync") as HTMLButtonElement,
   btnZoomOut: document.getElementById("btn-zoom-out") as HTMLButtonElement,
   btnZoomFit: document.getElementById("btn-zoom-fit") as HTMLButtonElement,
   btnZoomIn: document.getElementById("btn-zoom-in") as HTMLButtonElement,
@@ -180,7 +229,6 @@ const el = {
   btnTreeExpandAll: document.getElementById("btn-tree-expand-all") as HTMLButtonElement,
   btnTreeCollapseAll: document.getElementById("btn-tree-collapse-all") as HTMLButtonElement,
   btnTreeRefresh: document.getElementById("btn-tree-refresh") as HTMLButtonElement,
-  btnTreeClose: document.getElementById("btn-tree-close") as HTMLButtonElement,
   treeContent: document.getElementById("tree-content") as HTMLDivElement,
   resizerTree: document.getElementById("resizer-tree") as HTMLDivElement,
   splitMain: document.getElementById("split-main") as HTMLDivElement,
@@ -190,7 +238,6 @@ const el = {
   btnFontDec: document.getElementById("btn-font-dec") as HTMLButtonElement,
   btnFontReset: document.getElementById("btn-font-reset") as HTMLButtonElement,
   btnFontInc: document.getElementById("btn-font-inc") as HTMLButtonElement,
-  activeFileLabel: document.getElementById("active-file-label") as HTMLSpanElement,
   dirtyDot: document.getElementById("dirty-dot") as HTMLSpanElement,
   btnOpenNative: document.getElementById("btn-open-native") as HTMLButtonElement,
   editorHost: document.getElementById("editor-host") as HTMLDivElement,
@@ -222,18 +269,26 @@ const el = {
 };
 
 type TreeViewMode = "workspace" | "compact" | "document" | "all";
+type PdfStatusKind = "default" | "loading" | "projectLoading" | "loaded" | "error";
+
+const initialLocaleInfo = detectInitialLocale();
 
 // App state
 const state = {
+  locale: initialLocaleInfo.locale as Locale,
+  manualLocale: initialLocaleInfo.manual,
+
   workspaceDir: null as string | null,
   workspaceTree: null as WorkspaceTreeNode | null,
   allFilesTree: null as WorkspaceTreeNode | null,
   treeViewMode: "workspace" as TreeViewMode,
   expandedDirs: new Set<string>(),
+  treeNodeByPath: new Map<string, WorkspaceTreeNode>(),
   treeVisible: false,
   treeInitialized: false,
   treeWidthPx: 224,
   texSplitPct: 48,
+  activeResizer: null as "tree" | "editor" | null,
   editorFontSize: 12.5,
   lastActivePane: "tex" as "tex" | "pdf",
   rootFile: null as string | null,
@@ -246,6 +301,8 @@ const state = {
   engine: "auto",
   pdfPath: null as string | null,
   pdfMtimeMs: null as number | null,
+  pdfSizeBytes: 0,
+  pdfStatusKind: "default" as PdfStatusKind,
   synctexExists: false,
   lastCompile: null as CompileResult | null,
   compiling: false,
@@ -253,7 +310,7 @@ const state = {
   pendingSelection: null as PendingSelection | null,
   selectionToken: 0,
 
-  // PDF viewer state
+  // PDF viewer bounded state
   pdfDoc: null as pdfjsLib.PDFDocumentProxy | null,
   pdfBytes: null as Uint8Array | null,
   pdfBasePageWidth: 612,
@@ -265,14 +322,32 @@ const state = {
   renderedScale: 1.0,
   totalPages: 0,
   currentPage: 1,
+  lastPageText: "0 / 0",
+  pageSlots: [] as PageSlot[],
+  visiblePages: new Set<number>(),
   renderedPages: new Set<number>(),
+  renderQueue: [] as number[],
+  renderQueueRunning: false,
+  renderingPageNum: null as number | null,
+  activeRenderTask: null as pdfjsLib.RenderTask | null,
+  activeTextLayerTask: null as pdfjsLib.TextLayer | null,
+  pdfContentHeight: 0,
+  pdfContentWidth: 0,
   pageObserver: null as IntersectionObserver | null,
+
+  // Zoom / scroll coalescing
+  isPdfZooming: false,
+  zoomRafId: null as number | null,
+  pendingZoomFactor: 1,
+  pendingZoomAnchorX: undefined as number | undefined,
+  pendingZoomAnchorY: undefined as number | undefined,
+  scrollRafId: null as number | null,
 
   // Host capabilities
   canSendMessage: true,
   canUpdateContext: true,
 
-  // Timers & wheel accumulators
+  // Timers & accumulators
   autoCompileTimer: null as number | null,
   pdfWheelTimer: null as number | null,
   texWheelAccum: 0,
@@ -280,10 +355,19 @@ const state = {
   syncClearTimer: null as number | null,
   toastTimer: null as number | null,
   suppressEditorChange: false,
+  pollInFlight: false,
 };
+
+const t = createTranslator(() => state.locale);
 
 const app = new App({ name: "LaTeX Studio", version: "1.0.0" }, {});
 let editorView: EditorView | null = null;
+
+function pathBaseName(p: string): string {
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
 
 function showToast(msg: string, ms = 2200) {
   el.toast.textContent = msg;
@@ -301,11 +385,10 @@ function getRelFile(absPath: string): string {
     const rootDir = state.rootFile.slice(0, state.rootFile.lastIndexOf("/") + 1);
     if (absPath.startsWith(rootDir)) return absPath.slice(rootDir.length);
   }
-  const parts = absPath.split("/");
-  return parts[parts.length - 1] || absPath;
+  return pathBaseName(absPath) || absPath;
 }
 
-function applyTheme(ctx: McpUiHostContext | undefined) {
+function applyHostContext(ctx: McpUiHostContext | undefined) {
   if (!ctx) return;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
@@ -313,6 +396,13 @@ function applyTheme(ctx: McpUiHostContext | undefined) {
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
+  }
+  if (ctx.locale && !state.manualLocale) {
+    const hostLocale = resolveLocale(ctx.locale);
+    if (hostLocale !== state.locale) {
+      state.locale = hostLocale;
+      applyI18n();
+    }
   }
 }
 
@@ -327,6 +417,133 @@ async function callTool<T = Record<string, unknown>>(
     throw new Error(msg);
   }
   return (res.structuredContent ?? {}) as T;
+}
+
+// ================= INTERNATIONALIZATION (i18n) =================
+
+const TREE_VIEW_LABEL_KEYS: Record<TreeViewMode, I18nKey> = {
+  workspace: "tree.mode.workspace",
+  compact: "tree.mode.compact",
+  document: "tree.mode.document",
+  all: "tree.mode.all",
+};
+
+function updateProjectChipLabel() {
+  const target = state.workspaceDir || state.rootFile;
+  if (target) {
+    const name = pathBaseName(target) || target;
+    el.projectChipLabel.textContent = name;
+    el.btnOpenPath.title = `${target}\n${t("toolbar.openProjectTitle")}`;
+  } else {
+    el.projectChipLabel.textContent = t("toolbar.openProject");
+    el.btnOpenPath.title = t("toolbar.openProjectTitle");
+  }
+}
+
+function updatePdfStatusLabel(kind?: PdfStatusKind) {
+  if (kind) state.pdfStatusKind = kind;
+  switch (state.pdfStatusKind) {
+    case "loading":
+      el.pdfStatusLabel.textContent = t("pdf.loading");
+      break;
+    case "projectLoading":
+      el.pdfStatusLabel.textContent = t("pdf.projectLoading");
+      break;
+    case "error":
+      el.pdfStatusLabel.textContent = t("pdf.loadFailed");
+      break;
+    case "loaded":
+      if (state.pdfPath) {
+        const kb = Math.round(state.pdfSizeBytes / 1024);
+        el.pdfStatusLabel.textContent = t("pdf.statusLoaded", {
+          name: getRelFile(state.pdfPath),
+          pages: state.totalPages,
+          kb,
+        });
+      } else {
+        el.pdfStatusLabel.textContent = t("pdf.statusDefault");
+      }
+      break;
+    case "default":
+    default:
+      el.pdfStatusLabel.textContent = t("pdf.statusDefault");
+      break;
+  }
+}
+
+function renderShortcutsPopover() {
+  const modKey = MOD_LABEL.replace(/\+$/, "");
+  const rows: Array<{ desc: string; keys: string[] }> = [
+    { desc: t("shortcuts.compile"), keys: [modKey, "S"] },
+    { desc: t("shortcuts.forwardSync"), keys: [modKey, t("shortcuts.clickKey"), `${modKey}J`] },
+    { desc: t("shortcuts.reverseSync"), keys: [modKey, t("shortcuts.clickKey"), t("shortcuts.dblClickKey")] },
+    { desc: t("shortcuts.zoom"), keys: [modKey, t("shortcuts.wheelKey"), "+ / − / 0"] },
+    { desc: t("shortcuts.sidebar"), keys: [modKey, "B / 1"] },
+    { desc: t("shortcuts.quote"), keys: [t("shortcuts.selectText")] },
+  ];
+
+  const frag = document.createDocumentFragment();
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "shortcut-row";
+    const desc = document.createElement("span");
+    desc.className = "shortcut-desc";
+    desc.textContent = r.desc;
+    const keysWrap = document.createElement("span");
+    keysWrap.className = "shortcut-keys";
+    for (const k of r.keys) {
+      const kbd = document.createElement("kbd");
+      kbd.textContent = k;
+      keysWrap.appendChild(kbd);
+    }
+    row.append(desc, keysWrap);
+    frag.appendChild(row);
+  }
+  el.shortcutsList.replaceChildren(frag);
+}
+
+function applyI18n() {
+  document.documentElement.lang = state.locale === "zh" ? "zh-CN" : "en";
+
+  for (const node of Array.from(document.querySelectorAll("[data-i18n]")) as HTMLElement[]) {
+    const key = node.dataset.i18n as I18nKey | undefined;
+    if (key) node.textContent = t(key);
+  }
+  for (const node of Array.from(document.querySelectorAll("[data-i18n-title]")) as HTMLElement[]) {
+    const key = node.dataset.i18nTitle as I18nKey | undefined;
+    if (key) node.title = t(key);
+  }
+  for (const node of Array.from(
+    document.querySelectorAll("[data-i18n-placeholder]")
+  ) as HTMLInputElement[]) {
+    const key = node.dataset.i18nPlaceholder as I18nKey | undefined;
+    if (key) node.placeholder = t(key);
+  }
+
+  el.btnLang.textContent = t("toolbar.langToggle");
+  el.treeViewLabel.textContent = t(TREE_VIEW_LABEL_KEYS[state.treeViewMode]);
+  el.compileLabel.textContent = state.compiling ? t("toolbar.compiling") : t("toolbar.compile");
+
+  const sidebarTitle = state.treeVisible ? t("sidebar.collapseTitle") : t("sidebar.expandTitle");
+  el.btnToggleTree.title = sidebarTitle;
+
+  updateProjectChipLabel();
+  updateZoomLabel();
+  updatePdfStatusLabel();
+  renderShortcutsPopover();
+
+  if (state.lastCompile) {
+    renderDiagnostics(state.lastCompile, false);
+  }
+  renderQuotesTray();
+  populateFileSelect();
+  if (state.treeViewMode === "document" && state.workspaceTree) {
+    renderWorkspaceTree();
+  }
+  if (!el.popover.classList.contains("hidden") && state.pendingSelection) {
+    el.btnPopJump.textContent =
+      state.pendingSelection.source === "tex" ? t("popover.jumpToPdf") : t("popover.jumpToTex");
+  }
 }
 
 // ================= CODEMIRROR EDITOR =================
@@ -457,7 +674,12 @@ function jumpEditorToLine(lineNum: number, highlight = true) {
   }
 }
 
-async function openEditorFile(filePath: string, jumpLine?: number | null, preserveScroll = false) {
+async function openEditorFile(
+  filePath: string,
+  jumpLine?: number | null,
+  preserveScroll = false,
+  skipTreeRender = false
+) {
   if (state.dirty && state.activeFile && state.activeFile !== filePath) {
     await saveActiveFile();
   }
@@ -468,23 +690,32 @@ async function openEditorFile(filePath: string, jumpLine?: number | null, preser
   state.activeFileMtimeMs = data.mtimeMs;
   setEditorDoc(data.content, preserveScroll);
   setDirty(false);
-  el.activeFileLabel.textContent = getRelFile(data.path);
-  el.activeFileLabel.title = data.path;
 
-  // Ensure dropdown reflects active file (even if it wasn't in initial projectFiles)
+  // Ensure dropdown reflects active file (even if outside initial projectFiles)
   if (!Array.from(el.fileSelect.options).some((o) => o.value === data.path)) {
+    // Remove placeholder option if present
+    if (el.fileSelect.options.length === 1 && el.fileSelect.options[0].value === "") {
+      el.fileSelect.innerHTML = "";
+    }
     const opt = document.createElement("option");
     opt.value = data.path;
     opt.textContent = getRelFile(data.path);
     el.fileSelect.appendChild(opt);
   }
   el.fileSelect.value = data.path;
+  el.fileSelect.title = `${data.path}\n${t("tex.fileSelectTitle")}`;
 
   if (jumpLine && jumpLine > 0) {
     jumpEditorToLine(jumpLine, true);
   }
-  expandAncestors(data.path);
-  renderWorkspaceTree();
+  if (!skipTreeRender) {
+    const expandedAny = expandAncestors(data.path);
+    if (expandedAny || el.treeContent.childElementCount === 0) {
+      renderWorkspaceTree();
+    } else {
+      syncActiveTreeHighlight();
+    }
+  }
 }
 
 const EDITABLE_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
@@ -529,59 +760,202 @@ function setEditorFontSize(size: number, showFeedback = true) {
   el.editorHost.style.setProperty("--editor-font-size", `${clamped}px`);
   el.btnFontReset.textContent = Number.isInteger(clamped) ? String(clamped) : clamped.toFixed(1);
   if (showFeedback) {
-    showToast(`TeX 字号: ${clamped}px`, 1100);
+    showToast(t("tex.fontToast", { size: clamped }), 1100);
   }
 }
 
-function applyPdfVisualScale(nextScale: number, anchorX?: number, anchorY?: number) {
-  if (!state.pdfDoc || el.pdfPages.children.length === 0) return;
+// ================= HIGH-PERFORMANCE PDF ENGINE =================
 
-  const aX = anchorX ?? el.pdfScroll.clientWidth / 2;
-  const aY = anchorY ?? el.pdfScroll.clientHeight / 2;
-  const prevScrollH = Math.max(1, el.pdfScroll.scrollHeight);
-  const prevScrollW = Math.max(1, el.pdfScroll.scrollWidth);
-  const relY = (el.pdfScroll.scrollTop + aY) / prevScrollH;
-  const relX = (el.pdfScroll.scrollLeft + aX) / prevScrollW;
+function releaseCanvas(canvas: HTMLCanvasElement) {
+  canvas.width = 0;
+  canvas.height = 0;
+}
 
-  for (const wrapper of Array.from(el.pdfPages.children) as HTMLDivElement[]) {
-    const bw = Number(wrapper.dataset.baseWidth || state.pdfBasePageWidth);
-    const bh = Number(wrapper.dataset.baseHeight || state.pdfBasePageHeight);
-    const newW = Math.round(bw * nextScale);
-    const newH = Math.round(bh * nextScale);
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
 
-    wrapper.style.width = `${newW}px`;
-    wrapper.style.height = `${newH}px`;
-    wrapper.style.setProperty("--scale-factor", String(nextScale));
-    wrapper.dataset.scale = String(nextScale);
-
-    const canvas = wrapper.querySelector("canvas") as HTMLCanvasElement | null;
-    if (canvas && canvas.width > 0) {
-      canvas.style.width = `${newW}px`;
-      canvas.style.height = `${newH}px`;
+function cancelActivePdfRenders() {
+  state.pdfRenderGen++;
+  state.renderQueue.length = 0;
+  if (state.activeRenderTask) {
+    try {
+      state.activeRenderTask.cancel();
+    } catch {
+      // ignore cancellation errors
     }
+    state.activeRenderTask = null;
+  }
+  if (state.activeTextLayerTask) {
+    try {
+      state.activeTextLayerTask.cancel();
+    } catch {
+      // ignore cancellation errors
+    }
+    state.activeTextLayerTask = null;
+  }
+  state.renderingPageNum = null;
+}
 
-    const tl = wrapper.querySelector(".textLayer") as HTMLElement | null;
-    const rScale = Number(wrapper.dataset.renderedScale || state.renderedScale || nextScale);
-    if (tl && rScale > 0) {
-      tl.style.transform = Math.abs(nextScale - rScale) > 0.001 ? `scale(${nextScale / rScale})` : "";
+function evictPageSlot(slot: PageSlot) {
+  if (state.renderingPageNum === slot.pageNum) return;
+  releaseCanvas(slot.canvas);
+  if (slot.textLayer) {
+    try {
+      slot.textLayer.cancel();
+    } catch {
+      // ignore
+    }
+    slot.textLayer = null;
+  }
+  slot.textLayerDiv.replaceChildren();
+  slot.textLayerDiv.style.transform = "";
+  slot.textLayerDiv.style.removeProperty("--scale-factor");
+  slot.renderedScale = 0;
+  slot.textScale = 0;
+  slot.wrapper.dataset.renderedScale = "0";
+  state.renderedPages.delete(slot.pageNum);
+  if (slot.pdfPage) {
+    try {
+      slot.pdfPage.cleanup();
+    } catch {
+      // ignore
+    }
+    slot.pdfPage = null;
+  }
+}
+
+function evictDistantPages() {
+  while (state.renderedPages.size > MAX_RENDERED_PAGES) {
+    const candidates: PageSlot[] = [];
+    for (const pageNum of state.renderedPages) {
+      if (state.visiblePages.has(pageNum) || pageNum === state.renderingPageNum) continue;
+      const slot = state.pageSlots[pageNum - 1];
+      if (slot) candidates.push(slot);
+    }
+    if (candidates.length === 0) break;
+    candidates.sort((a, b) => {
+      const distDiff = Math.abs(b.pageNum - state.currentPage) - Math.abs(a.pageNum - state.currentPage);
+      if (distDiff !== 0) return distDiff;
+      return a.lastUsedAt - b.lastUsedAt;
+    });
+    evictPageSlot(candidates[0]);
+  }
+}
+
+function recomputePageLayoutMetrics(scale: number) {
+  let y = PDF_PAD_TOP;
+  let maxW = 0;
+  for (let i = 0; i < state.pageSlots.length; i++) {
+    const slot = state.pageSlots[i];
+    const w = Math.round(slot.baseWidth * scale);
+    const h = Math.round(slot.baseHeight * scale);
+    slot.widthPx = w;
+    slot.heightPx = h;
+    slot.topPx = y;
+    if (w > maxW) maxW = w;
+    y += h + PDF_PAGE_GAP;
+  }
+  state.pdfContentHeight =
+    state.pageSlots.length > 0 ? y - PDF_PAGE_GAP + PDF_PAD_BOTTOM : 0;
+  state.pdfContentWidth = maxW > 0 ? maxW + PDF_PAD_X : 0;
+}
+
+function enqueuePageRender(pageNum: number, prioritizeFront = false) {
+  const idx = state.renderQueue.indexOf(pageNum);
+  if (prioritizeFront) {
+    if (idx > 0) state.renderQueue.splice(idx, 1);
+    if (idx !== 0) state.renderQueue.unshift(pageNum);
+  } else if (idx < 0) {
+    state.renderQueue.push(pageNum);
+  }
+}
+
+function pageNeedsRender(slot: PageSlot, targetScale: number): boolean {
+  if (slot.renderedScale <= 0) return true;
+  return Math.abs(slot.renderedScale - targetScale) / targetScale > 0.015;
+}
+
+function applyPdfVisualScale(nextScale: number, anchorX?: number, anchorY?: number) {
+  if (!state.pdfDoc || state.pageSlots.length === 0) return;
+
+  // Read layout metrics ONCE before batching DOM style writes (zero forced reflow)
+  const clientW = el.pdfScroll.clientWidth;
+  const clientH = el.pdfScroll.clientHeight;
+  const prevScrollTop = el.pdfScroll.scrollTop;
+  const prevScrollLeft = el.pdfScroll.scrollLeft;
+  const prevScrollH = Math.max(1, state.pdfContentHeight || clientH);
+  const prevScrollW = Math.max(1, state.pdfContentWidth || clientW);
+  const aX = anchorX ?? clientW / 2;
+  const aY = anchorY ?? clientH / 2;
+  const relY = (prevScrollTop + aY) / prevScrollH;
+  const relX = (prevScrollLeft + aX) / prevScrollW;
+
+  let y = PDF_PAD_TOP;
+  let maxW = 0;
+
+  for (let i = 0; i < state.pageSlots.length; i++) {
+    const slot = state.pageSlots[i];
+    const newW = Math.round(slot.baseWidth * nextScale);
+    const newH = Math.round(slot.baseHeight * nextScale);
+    slot.widthPx = newW;
+    slot.heightPx = newH;
+    slot.topPx = y;
+    if (newW > maxW) maxW = newW;
+    y += newH + PDF_PAGE_GAP;
+
+    // Update contained wrapper size ONLY (never --scale-factor on wrapper; canvas scales via CSS 100%)
+    slot.wrapper.style.width = `${newW}px`;
+    slot.wrapper.style.height = `${newH}px`;
+    slot.wrapper.dataset.scale = String(nextScale);
+
+    // GPU-transform only rendered TextLayers (<= MAX_RENDERED_PAGES) without relayouting 16k spans
+    if (slot.textScale > 0 && slot.textLayer) {
+      const ratio = nextScale / slot.textScale;
+      slot.textLayerDiv.style.transform = Math.abs(ratio - 1) > 0.001 ? `scale(${ratio})` : "";
     }
   }
 
-  el.pdfScroll.scrollTop = Math.max(0, relY * el.pdfScroll.scrollHeight - aY);
-  el.pdfScroll.scrollLeft = Math.max(0, relX * el.pdfScroll.scrollWidth - aX);
+  const newScrollH = state.pageSlots.length > 0 ? y - PDF_PAGE_GAP + PDF_PAD_BOTTOM : 0;
+  const newScrollW = maxW > 0 ? maxW + PDF_PAD_X : 0;
+  state.pdfContentHeight = newScrollH;
+  state.pdfContentWidth = newScrollW;
+
+  const maxTop = Math.max(0, newScrollH - clientH);
+  const maxLeft = Math.max(0, newScrollW - clientW);
+  el.pdfScroll.scrollTop = Math.max(0, Math.min(maxTop, relY * Math.max(clientH, newScrollH) - aY));
+  el.pdfScroll.scrollLeft = Math.max(0, Math.min(maxLeft, relX * Math.max(clientW, newScrollW) - aX));
   updateCurrentPageIndicator();
 }
 
 function commitPdfZoomRender() {
+  state.isPdfZooming = false;
   if (!state.pdfDoc) {
     if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
     return;
   }
-  const gen = ++state.pdfRenderGen;
+
+  cancelActivePdfRenders();
   const scale = state.currentScale;
   state.renderedScale = scale;
-  state.renderedPages.clear();
-  attachPageObserver(state.pdfDoc, scale, gen);
+
+  const targets =
+    state.visiblePages.size > 0
+      ? Array.from(state.visiblePages)
+      : [Math.min(Math.max(1, state.currentPage), state.totalPages)];
+  targets.sort((a, b) => Math.abs(a - state.currentPage) - Math.abs(b - state.currentPage));
+
+  for (const pageNum of targets) {
+    const slot = state.pageSlots[pageNum - 1];
+    if (slot && pageNeedsRender(slot, scale)) {
+      enqueuePageRender(pageNum);
+    }
+  }
+
+  if (!state.pageObserver) {
+    attachPageObserver(state.pdfDoc);
+  }
+  void pumpPdfRenderQueue();
 }
 
 function scheduleCommitPdfZoom(immediate: boolean) {
@@ -595,15 +969,24 @@ function scheduleCommitPdfZoom(immediate: boolean) {
     state.pdfWheelTimer = window.setTimeout(() => {
       state.pdfWheelTimer = null;
       commitPdfZoomRender();
-    }, 160);
+    }, PDF_ZOOM_COMMIT_DEBOUNCE_MS);
   }
 }
 
-function zoomPdfByFactor(factor: number, immediate = true, anchorX?: number, anchorY?: number) {
+function zoomPdfByFactor(
+  factor: number,
+  immediate = true,
+  anchorX?: number,
+  anchorY?: number,
+  alreadyCancelled = false
+) {
   if (!state.pdfDoc && !state.pdfBytes) return;
   const nextScale = Math.max(0.45, Math.min(3.2, Number((state.currentScale * factor).toFixed(4))));
   if (Math.abs(nextScale - state.currentScale) < 0.0005) return;
 
+  if (!alreadyCancelled) {
+    cancelActivePdfRenders();
+  }
   state.zoomMode = "manual";
   state.manualScale = nextScale;
   state.currentScale = nextScale;
@@ -617,9 +1000,24 @@ function zoomPdfByFactor(factor: number, immediate = true, anchorX?: number, anc
   }
 }
 
+function flushPendingPdfZoom() {
+  state.zoomRafId = null;
+  const factor = state.pendingZoomFactor;
+  const ax = state.pendingZoomAnchorX;
+  const ay = state.pendingZoomAnchorY;
+  state.pendingZoomFactor = 1;
+  state.pendingZoomAnchorX = undefined;
+  state.pendingZoomAnchorY = undefined;
+  if (Math.abs(factor - 1) >= 0.0005) {
+    zoomPdfByFactor(factor, false, ax, ay, true);
+  }
+}
+
 function resetPdfZoom() {
   state.zoomMode = "fit";
+  state.isPdfZooming = false;
   if (!state.pdfDoc && !state.pdfBytes) return;
+  cancelActivePdfRenders();
   const fitScale = computeTargetScale(state.pdfBasePageWidth);
   state.currentScale = fitScale;
   updateZoomLabel();
@@ -627,7 +1025,7 @@ function resetPdfZoom() {
     applyPdfVisualScale(fitScale);
   }
   scheduleCommitPdfZoom(true);
-  showToast("PDF: 自适应宽度", 1100);
+  showToast(t("pdf.fitToast"), 1100);
 }
 
 function fitPdfInPlace(immediate = false) {
@@ -637,6 +1035,8 @@ function fitPdfInPlace(immediate = false) {
     return;
   }
   const fitScale = computeTargetScale(state.pdfBasePageWidth);
+  if (Math.abs(fitScale - state.currentScale) < 0.004) return;
+  cancelActivePdfRenders();
   state.currentScale = fitScale;
   updateZoomLabel();
   applyPdfVisualScale(fitScale);
@@ -646,7 +1046,7 @@ function fitPdfInPlace(immediate = false) {
 async function saveActiveFile(): Promise<boolean> {
   if (!state.activeFile || !editorView) return false;
   if (!isEditableFile(state.activeFile)) {
-    showToast("该脚本文件为只读预览（仅支持保存 LaTeX 相关文件）", 2200);
+    showToast(t("tex.readOnlySaveToast"), 2200);
     return false;
   }
   const content = editorView.state.doc.toString();
@@ -665,10 +1065,11 @@ function setCompilingUI(active: boolean) {
   state.compiling = active;
   el.btnCompile.disabled = active;
   el.compileSpinner.classList.toggle("hidden", !active);
-  el.compileLabel.textContent = active ? "编译中…" : "编译";
+  el.compileIcon.classList.toggle("hidden", active);
+  el.compileLabel.textContent = active ? t("toolbar.compiling") : t("toolbar.compile");
 }
 
-function renderDiagnostics(res: CompileResult | null) {
+function renderDiagnostics(res: CompileResult | null, openDrawerOnError = true) {
   state.lastCompile = res;
   if (!res) {
     el.btnDiagBadge.classList.add("hidden");
@@ -677,29 +1078,36 @@ function renderDiagnostics(res: CompileResult | null) {
 
   const errCount = res.errors.length;
   const warnCount = res.warnings.length;
+  const sec = (res.durationMs / 1000).toFixed(1);
   el.btnDiagBadge.classList.remove("hidden", "ok", "error", "warn");
   if (!res.ok || errCount > 0) {
     el.btnDiagBadge.classList.add("error");
-    el.btnDiagBadge.textContent = `✕ ${errCount || 1} 错误`;
+    el.btnDiagBadge.textContent = t("diag.badgeError", { count: errCount || 1 });
   } else if (warnCount > 0) {
     el.btnDiagBadge.classList.add("warn");
-    el.btnDiagBadge.textContent = `✓ ${(res.durationMs / 1000).toFixed(1)}s · ${warnCount} 警告`;
+    el.btnDiagBadge.textContent = t("diag.badgeWarn", { sec, count: warnCount });
   } else {
     el.btnDiagBadge.classList.add("ok");
-    el.btnDiagBadge.textContent = `✓ ${(res.durationMs / 1000).toFixed(1)}s`;
+    el.btnDiagBadge.textContent = t("diag.badgeOk", { sec });
   }
 
-  el.diagTitle.textContent = `编译结果 (${res.compiler}/${res.engine}) · ${errCount} 错误, ${warnCount} 警告${res.preservedPreviousPdf ? " · 已保留上一版 PDF" : ""}`;
-  el.diagLog.textContent = res.logTail || "(无日志)";
+  el.diagTitle.textContent = t("diag.summary", {
+    compiler: res.compiler,
+    engine: res.engine,
+    errors: errCount,
+    warnings: warnCount,
+    preserved: res.preservedPreviousPdf ? t("diag.preservedSuffix") : "",
+  });
+  el.diagLog.textContent = res.logTail || t("diag.noLog");
   el.btnFixErrors.classList.toggle("hidden", res.ok && errCount === 0);
 
-  el.diagList.innerHTML = "";
+  const frag = document.createDocumentFragment();
   const all = [...res.errors, ...res.warnings];
   if (all.length === 0) {
     const empty = document.createElement("div");
     empty.className = "diag-item";
-    empty.textContent = "编译通过，无错误或警告。";
-    el.diagList.appendChild(empty);
+    empty.textContent = t("diag.emptyOk");
+    frag.appendChild(empty);
   } else {
     for (const item of all) {
       const row = document.createElement("div");
@@ -717,11 +1125,12 @@ function renderDiagnostics(res: CompileResult | null) {
       row.addEventListener("click", () => {
         void openEditorFile(item.file, item.line ?? 1);
       });
-      el.diagList.appendChild(row);
+      frag.appendChild(row);
     }
   }
+  el.diagList.replaceChildren(frag);
 
-  if (!res.ok) {
+  if (openDrawerOnError && !res.ok) {
     el.diagDrawer.classList.remove("hidden");
   }
 }
@@ -758,17 +1167,20 @@ async function saveAndCompile(saveFirst = true) {
       state.pdfPath = compileResult.pdfPath;
       state.pdfMtimeMs = compileResult.pdfMtimeMs;
       await loadPdfFromServer(compileResult.pdfPath, true);
-      showToast(`编译成功 (${(compileResult.durationMs / 1000).toFixed(1)}s)`);
+      showToast(t("toast.compileSuccess", { sec: (compileResult.durationMs / 1000).toFixed(1) }));
     } else if (!compileResult.ok) {
       showToast(
         compileResult.preservedPreviousPdf
-          ? "编译失败（已保留上一版 PDF 预览）"
-          : "编译失败，请查看诊断信息",
+          ? t("toast.compileFailedPreserved")
+          : t("toast.compileFailedDiag"),
         3000
       );
     }
   } catch (err) {
-    showToast(`编译出错: ${err instanceof Error ? err.message : String(err)}`, 3500);
+    showToast(
+      t("toast.compileError", { err: err instanceof Error ? err.message : String(err) }),
+      3500
+    );
   } finally {
     setCompilingUI(false);
   }
@@ -785,7 +1197,9 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return arr;
 }
 
-async function fetchPdfBytesChunked(pdfPath: string): Promise<{ bytes: Uint8Array; mtimeMs: number }> {
+async function fetchPdfBytesChunked(
+  pdfPath: string
+): Promise<{ bytes: Uint8Array; mtimeMs: number }> {
   const first = await callTool<{
     chunkBase64: string;
     chunkIndex: number;
@@ -794,13 +1208,23 @@ async function fetchPdfBytesChunked(pdfPath: string): Promise<{ bytes: Uint8Arra
     mtimeMs: number;
   }>("app_get_pdf", { pdf_path: pdfPath, chunk_index: 0 });
 
-  const chunks: Uint8Array[] = [base64ToUint8Array(first.chunkBase64)];
-  for (let i = 1; i < first.totalChunks; i++) {
-    const next = await callTool<{ chunkBase64: string }>("app_get_pdf", {
-      pdf_path: pdfPath,
-      chunk_index: i,
+  const chunks: Uint8Array[] = new Array(first.totalChunks);
+  chunks[0] = base64ToUint8Array(first.chunkBase64);
+
+  if (first.totalChunks > 1) {
+    const remaining = Array.from({ length: first.totalChunks - 1 }, (_, i) => i + 1);
+    const workers = Array.from({ length: Math.min(4, remaining.length) }, async () => {
+      while (remaining.length > 0) {
+        const idx = remaining.shift();
+        if (idx === undefined) break;
+        const next = await callTool<{ chunkBase64: string }>("app_get_pdf", {
+          pdf_path: pdfPath,
+          chunk_index: idx,
+        });
+        chunks[idx] = base64ToUint8Array(next.chunkBase64);
+      }
     });
-    chunks.push(base64ToUint8Array(next.chunkBase64));
+    await Promise.all(workers);
   }
 
   const full = new Uint8Array(first.totalBytes);
@@ -822,59 +1246,109 @@ function computeTargetScale(basePageWidthPt: number): number {
 
 function updateZoomLabel() {
   el.btnZoomFit.textContent =
-    state.zoomMode === "fit" ? "适应" : `${Math.round(state.currentScale * 100)}%`;
+    state.zoomMode === "fit" ? t("pdf.fitLabel") : `${Math.round(state.currentScale * 100)}%`;
 }
 
 async function loadPdfFromServer(pdfPath: string, preserveScroll: boolean) {
-  el.pdfStatusLabel.textContent = "PDF 加载中…";
+  updatePdfStatusLabel("loading");
   try {
     const { bytes, mtimeMs } = await fetchPdfBytesChunked(pdfPath);
     state.pdfBytes = bytes;
+    state.pdfSizeBytes = bytes.byteLength;
     state.pdfMtimeMs = mtimeMs;
     await renderPdfBytes(bytes, preserveScroll);
-    const kb = Math.round(bytes.byteLength / 1024);
-    el.pdfStatusLabel.textContent = `${getRelFile(pdfPath)} (${state.totalPages} 页 · ${kb} KB)`;
+    updatePdfStatusLabel("loaded");
   } catch (err) {
-    el.pdfStatusLabel.textContent = "PDF 加载失败";
-    showToast(`PDF 加载失败: ${err instanceof Error ? err.message : String(err)}`, 3000);
+    updatePdfStatusLabel("error");
+    showToast(
+      t("toast.pdfLoadFailed", { err: err instanceof Error ? err.message : String(err) }),
+      3000
+    );
   }
 }
 
-function attachPageObserver(doc: pdfjsLib.PDFDocumentProxy, scale: number, gen: number) {
+function attachPageObserver(_doc: pdfjsLib.PDFDocumentProxy) {
   if (state.pageObserver) {
     state.pageObserver.disconnect();
     state.pageObserver = null;
   }
+  state.visiblePages.clear();
   state.pageObserver = new IntersectionObserver(
     (entries) => {
+      let added = false;
       for (const entry of entries) {
+        const wrapper = entry.target as HTMLDivElement;
+        const pageNum = Number(wrapper.dataset.page);
+        if (!pageNum) continue;
         if (entry.isIntersecting) {
-          const wrapper = entry.target as HTMLDivElement;
-          const pageNum = Number(wrapper.dataset.page);
-          if (!state.renderedPages.has(pageNum)) {
-            void renderSinglePage(doc, pageNum, wrapper, scale, gen);
+          state.visiblePages.add(pageNum);
+          const slot = state.pageSlots[pageNum - 1];
+          if (slot && pageNeedsRender(slot, state.currentScale)) {
+            enqueuePageRender(pageNum);
+            added = true;
           }
+        } else {
+          state.visiblePages.delete(pageNum);
         }
+      }
+      if (added && !state.isPdfZooming) {
+        void pumpPdfRenderQueue();
       }
     },
     {
       root: el.pdfScroll,
-      rootMargin: "700px 0px",
+      rootMargin: "300px 0px",
     }
   );
-  for (const child of Array.from(el.pdfPages.children)) {
-    state.pageObserver.observe(child);
+  for (const slot of state.pageSlots) {
+    state.pageObserver.observe(slot.wrapper);
+  }
+}
+
+async function pumpPdfRenderQueue() {
+  if (state.renderQueueRunning || state.isPdfZooming || !state.pdfDoc) return;
+  state.renderQueueRunning = true;
+  try {
+    while (state.renderQueue.length > 0 && !state.isPdfZooming && state.pdfDoc) {
+      state.renderQueue.sort((a, b) => {
+        const aVis = state.visiblePages.has(a) ? 0 : 1;
+        const bVis = state.visiblePages.has(b) ? 0 : 1;
+        if (aVis !== bVis) return aVis - bVis;
+        return Math.abs(a - state.currentPage) - Math.abs(b - state.currentPage);
+      });
+
+      const pageNum = state.renderQueue.shift();
+      if (pageNum === undefined) break;
+
+      const slot = state.pageSlots[pageNum - 1];
+      if (!slot || !pageNeedsRender(slot, state.currentScale)) continue;
+
+      await renderSinglePage(state.pdfDoc, slot, state.currentScale, state.pdfRenderGen);
+      evictDistantPages();
+      await yieldToMain();
+    }
+  } finally {
+    state.renderQueueRunning = false;
   }
 }
 
 async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
-  const gen = ++state.pdfRenderGen;
+  cancelActivePdfRenders();
+  const gen = state.pdfRenderGen;
   const prevScrollTop = preserveScroll ? el.pdfScroll.scrollTop : 0;
 
   if (state.pageObserver) {
     state.pageObserver.disconnect();
     state.pageObserver = null;
   }
+
+  for (const slot of state.pageSlots) {
+    evictPageSlot(slot);
+  }
+  state.pageSlots = [];
+  state.visiblePages.clear();
+  state.renderedPages.clear();
+
   if (state.pdfDoc) {
     try {
       await state.pdfDoc.destroy();
@@ -895,8 +1369,8 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   }
 
   state.pdfDoc = doc;
+  state.pdfBytes = null;
   state.totalPages = doc.numPages;
-  state.renderedPages.clear();
 
   const firstPage = await doc.getPage(1);
   if (gen !== state.pdfRenderGen) return;
@@ -910,23 +1384,23 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   updateZoomLabel();
 
   el.pdfEmpty.classList.add("hidden");
-  el.pdfPages.innerHTML = "";
 
-  // Build accurately-sized page shells first so scroll position restores immediately!
   const defaultW = Math.round(baseVp.width * scale);
   const defaultH = Math.round(baseVp.height * scale);
+  const frag = document.createDocumentFragment();
+  const slots: PageSlot[] = [];
+  let y = PDF_PAD_TOP;
 
   for (let p = 1; p <= doc.numPages; p++) {
     const wrapper = document.createElement("div");
     wrapper.className = "pdf-page-wrapper";
     wrapper.dataset.page = String(p);
     wrapper.dataset.scale = String(scale);
-    wrapper.dataset.renderedScale = String(scale);
+    wrapper.dataset.renderedScale = "0";
     wrapper.dataset.baseWidth = String(baseVp.width);
     wrapper.dataset.baseHeight = String(baseVp.height);
     wrapper.style.width = `${defaultW}px`;
     wrapper.style.height = `${defaultH}px`;
-    wrapper.style.setProperty("--scale-factor", String(scale));
 
     const badge = document.createElement("div");
     badge.className = "pdf-page-badge";
@@ -944,104 +1418,206 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
     hlLayer.className = "synctex-highlight-layer";
     wrapper.appendChild(hlLayer);
 
-    el.pdfPages.appendChild(wrapper);
+    slots.push({
+      pageNum: p,
+      wrapper,
+      canvas,
+      textLayerDiv,
+      hlLayer,
+      baseWidth: baseVp.width,
+      baseHeight: baseVp.height,
+      widthPx: defaultW,
+      heightPx: defaultH,
+      topPx: y,
+      renderedScale: 0,
+      textScale: 0,
+      textLayer: null,
+      pdfPage: p === 1 ? firstPage : null,
+      lastUsedAt: 0,
+    });
+    y += defaultH + PDF_PAGE_GAP;
+    frag.appendChild(wrapper);
   }
+
+  state.pageSlots = slots;
+  state.pdfContentHeight = slots.length > 0 ? y - PDF_PAGE_GAP + PDF_PAD_BOTTOM : 0;
+  state.pdfContentWidth = slots.length > 0 ? defaultW + PDF_PAD_X : 0;
+  el.pdfPages.replaceChildren(frag);
 
   if (preserveScroll) {
     el.pdfScroll.scrollTop = prevScrollTop;
   }
 
-  // Lazy-render visible & nearby pages using IntersectionObserver for instant startup
-  attachPageObserver(doc, scale, gen);
+  attachPageObserver(doc);
   updateCurrentPageIndicator();
 }
 
 async function renderSinglePage(
   doc: pdfjsLib.PDFDocumentProxy,
-  pageNum: number,
-  wrapper: HTMLDivElement,
+  slot: PageSlot,
   scale: number,
   gen: number
 ) {
-  if (gen !== state.pdfRenderGen || state.renderedPages.has(pageNum)) return;
-  state.renderedPages.add(pageNum);
+  if (gen !== state.pdfRenderGen || state.isPdfZooming) return;
+
+  state.renderingPageNum = slot.pageNum;
+  let newCanvas: HTMLCanvasElement | null = null;
+  let swappedCanvas = false;
 
   try {
-    const page = await doc.getPage(pageNum);
-    if (gen !== state.pdfRenderGen) return;
+    const page = slot.pdfPage ?? (await doc.getPage(slot.pageNum));
+    slot.pdfPage = page;
+    if (gen !== state.pdfRenderGen || state.isPdfZooming) return;
 
     const baseVp = page.getViewport({ scale: 1 });
-    wrapper.dataset.baseWidth = String(baseVp.width);
-    wrapper.dataset.baseHeight = String(baseVp.height);
+    if (
+      Math.abs(baseVp.width - slot.baseWidth) > 0.5 ||
+      Math.abs(baseVp.height - slot.baseHeight) > 0.5
+    ) {
+      slot.baseWidth = baseVp.width;
+      slot.baseHeight = baseVp.height;
+      slot.wrapper.dataset.baseWidth = String(baseVp.width);
+      slot.wrapper.dataset.baseHeight = String(baseVp.height);
+      recomputePageLayoutMetrics(state.currentScale);
+    }
 
     const viewport = page.getViewport({ scale });
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDprByPixels = Math.sqrt(
+      MAX_CANVAS_PIXELS / Math.max(1, viewport.width * viewport.height)
+    );
+    const dpr = Math.max(0.75, Math.min(rawDpr, maxDprByPixels));
 
-    wrapper.style.width = `${viewport.width}px`;
-    wrapper.style.height = `${viewport.height}px`;
-    wrapper.style.setProperty("--scale-factor", String(scale));
-    wrapper.dataset.scale = String(scale);
+    const cssW = Math.round(viewport.width);
+    const cssH = Math.round(viewport.height);
+    slot.widthPx = cssW;
+    slot.heightPx = cssH;
+    slot.wrapper.style.width = `${cssW}px`;
+    slot.wrapper.style.height = `${cssH}px`;
+    slot.wrapper.dataset.scale = String(scale);
 
-    // Render to an offscreen canvas so existing page bitmap stays visible with zero flicker!
-    const newCanvas = document.createElement("canvas");
-    newCanvas.width = Math.floor(viewport.width * dpr);
-    newCanvas.height = Math.floor(viewport.height * dpr);
-    newCanvas.style.width = `${viewport.width}px`;
-    newCanvas.style.height = `${viewport.height}px`;
+    // Opaque offscreen canvas sized within memory/pixel budget
+    newCanvas = document.createElement("canvas");
+    newCanvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+    newCanvas.height = Math.max(1, Math.floor(viewport.height * dpr));
 
-    const ctx = newCanvas.getContext("2d");
-    if (!ctx) return;
+    const ctx = newCanvas.getContext("2d", { alpha: false });
+    if (!ctx) {
+      releaseCanvas(newCanvas);
+      return;
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, newCanvas.width, newCanvas.height);
 
-    await page.render({
+    const renderTask = page.render({
       canvasContext: ctx,
       viewport,
       transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-    }).promise;
+    });
+    state.activeRenderTask = renderTask;
+    await renderTask.promise;
+    state.activeRenderTask = null;
 
-    if (gen !== state.pdfRenderGen) return;
-
-    const oldCanvas = wrapper.querySelector("canvas");
-    if (oldCanvas) {
-      oldCanvas.replaceWith(newCanvas);
-    } else {
-      wrapper.prepend(newCanvas);
+    if (gen !== state.pdfRenderGen || state.isPdfZooming) {
+      releaseCanvas(newCanvas);
+      return;
     }
-    wrapper.dataset.renderedScale = String(scale);
 
-    // Render selectable TextLayer accurately over the canvas
-    const textLayerDiv = wrapper.querySelector(".textLayer") as HTMLDivElement;
-    textLayerDiv.style.transform = "";
-    textLayerDiv.innerHTML = "";
+    const oldCanvas = slot.canvas;
+    oldCanvas.replaceWith(newCanvas);
+    releaseCanvas(oldCanvas);
+    slot.canvas = newCanvas;
+    swappedCanvas = true;
+    slot.renderedScale = scale;
+    slot.wrapper.dataset.renderedScale = String(scale);
+    slot.lastUsedAt = Date.now();
+    state.renderedPages.add(slot.pageNum);
+
+    // Yield 1 tick so the crisp canvas paints immediately before TextLayer layout
+    await yieldToMain();
+    if (gen !== state.pdfRenderGen || state.isPdfZooming) return;
+
+    slot.textLayerDiv.style.setProperty("--scale-factor", String(scale));
+    slot.textLayerDiv.style.transform = "";
+    slot.textScale = scale;
+
+    if (slot.textLayer) {
+      try {
+        slot.textLayer.update({ viewport });
+        return;
+      } catch {
+        // Fallback to clean TextLayer rebuild if update throws
+        try {
+          slot.textLayer.cancel();
+        } catch {
+          // ignore
+        }
+        slot.textLayer = null;
+      }
+    }
+
+    slot.textLayerDiv.replaceChildren();
     const textContent = await page.getTextContent();
-    if (gen !== state.pdfRenderGen) return;
+    if (gen !== state.pdfRenderGen || state.isPdfZooming) {
+      slot.textScale = 0;
+      return;
+    }
 
     const textLayer = new pdfjsLib.TextLayer({
       textContentSource: textContent,
-      container: textLayerDiv,
+      container: slot.textLayerDiv,
       viewport,
     });
+    state.activeTextLayerTask = textLayer;
     await textLayer.render();
+    state.activeTextLayerTask = null;
+
+    if (gen !== state.pdfRenderGen || state.isPdfZooming) {
+      slot.textLayerDiv.replaceChildren();
+      slot.textScale = 0;
+      return;
+    }
+    slot.textLayer = textLayer;
   } catch {
-    state.renderedPages.delete(pageNum);
+    state.activeRenderTask = null;
+    state.activeTextLayerTask = null;
+    if (newCanvas && !swappedCanvas) {
+      releaseCanvas(newCanvas);
+    }
+  } finally {
+    if (state.renderingPageNum === slot.pageNum) {
+      state.renderingPageNum = null;
+    }
   }
 }
 
 function updateCurrentPageIndicator() {
-  if (state.totalPages === 0) {
-    el.pageIndicator.textContent = "0 / 0";
+  if (state.totalPages === 0 || state.pageSlots.length === 0) {
+    if (state.lastPageText !== "0 / 0") {
+      state.lastPageText = "0 / 0";
+      el.pageIndicator.textContent = "0 / 0";
+    }
     return;
   }
   const scrollMid = el.pdfScroll.scrollTop + el.pdfScroll.clientHeight * 0.3;
+  let lo = 0;
+  let hi = state.pageSlots.length - 1;
   let active = 1;
-  for (const child of Array.from(el.pdfPages.children) as HTMLDivElement[]) {
-    if (child.offsetTop <= scrollMid) {
-      active = Number(child.dataset.page) || active;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (state.pageSlots[mid].topPx <= scrollMid) {
+      active = state.pageSlots[mid].pageNum;
+      lo = mid + 1;
     } else {
-      break;
+      hi = mid - 1;
     }
   }
   state.currentPage = active;
-  el.pageIndicator.textContent = `${active} / ${state.totalPages}`;
+  const text = `${active} / ${state.totalPages}`;
+  if (text !== state.lastPageText) {
+    state.lastPageText = text;
+    el.pageIndicator.textContent = text;
+  }
 }
 
 // ================= SYNCTEX BIDIRECTIONAL =================
@@ -1066,27 +1642,29 @@ async function runForwardSync(explicitLine?: number, explicitColumn?: number) {
     });
 
     if (!res.ok || !res.page || !res.boxes?.length) {
-      showToast("未找到对应 PDF 位置（请先编译生成 SyncTeX）");
+      showToast(t("toast.forwardSyncMiss"));
       return;
     }
 
-    const wrapper = el.pdfPages.querySelector(
-      `.pdf-page-wrapper[data-page="${res.page}"]`
-    ) as HTMLDivElement | null;
+    const slot = state.pageSlots[res.page - 1];
+    const wrapper =
+      slot?.wrapper ??
+      (el.pdfPages.querySelector(`.pdf-page-wrapper[data-page="${res.page}"]`) as HTMLDivElement | null);
     if (!wrapper) return;
 
-    const scale = Number(wrapper.dataset.scale || state.currentScale);
+    const scale = state.currentScale;
     const firstBox = res.boxes[0];
-    const targetTop = wrapper.offsetTop + Math.max(0, (firstBox.v - firstBox.height) * scale - 120);
+    const baseTop = slot ? slot.topPx : wrapper.offsetTop;
+    const targetTop = baseTop + Math.max(0, (firstBox.v - firstBox.height) * scale - 120);
     el.pdfScroll.scrollTo({ top: targetTop, behavior: "smooth" });
 
-    // Ensure page is rendered
-    if (state.pdfDoc && !state.renderedPages.has(res.page)) {
-      await renderSinglePage(state.pdfDoc, res.page, wrapper, scale, state.pdfRenderGen);
+    if (slot && pageNeedsRender(slot, scale)) {
+      enqueuePageRender(res.page, true);
+      void pumpPdfRenderQueue();
     }
 
-    const hlLayer = wrapper.querySelector(".synctex-highlight-layer") as HTMLDivElement;
-    hlLayer.innerHTML = "";
+    const hlLayer = slot ? slot.hlLayer : (wrapper.querySelector(".synctex-highlight-layer") as HTMLDivElement);
+    hlLayer.replaceChildren();
     for (const b of res.boxes.filter((x) => x.page === res.page)) {
       const div = document.createElement("div");
       div.className = "synctex-box";
@@ -1097,10 +1675,10 @@ async function runForwardSync(explicitLine?: number, explicitColumn?: number) {
       hlLayer.appendChild(div);
     }
     window.setTimeout(() => {
-      hlLayer.innerHTML = "";
+      hlLayer.replaceChildren();
     }, 2500);
   } catch (err) {
-    showToast(`SyncTeX 定位失败: ${err instanceof Error ? err.message : String(err)}`);
+    showToast(t("toast.synctexFailed", { err: err instanceof Error ? err.message : String(err) }));
   }
 }
 
@@ -1161,7 +1739,7 @@ function formatSelectionLoc(sel: PendingSelection): string {
 function showSelectionPopover(sel: PendingSelection, openCommentImmediately = false) {
   state.pendingSelection = sel;
   el.popoverLoc.textContent = formatSelectionLoc(sel);
-  el.btnPopJump.textContent = sel.source === "tex" ? "→ PDF" : "← 源码";
+  el.btnPopJump.textContent = sel.source === "tex" ? t("popover.jumpToPdf") : t("popover.jumpToTex");
   el.btnPopQuote.classList.toggle("hidden", !state.canUpdateContext);
   el.btnPopAttachComment.classList.toggle("hidden", !state.canUpdateContext);
   el.btnPopSendComment.classList.toggle("hidden", !state.canSendMessage);
@@ -1183,7 +1761,7 @@ function showSelectionPopover(sel: PendingSelection, openCommentImmediately = fa
 }
 
 function formatQuoteLabel(q: QuoteRecord): string {
-  const prefix = q.comment ? "评论" : "引用";
+  const prefix = q.comment ? t("quotes.tagComment") : t("quotes.tagQuote");
   const lineStr =
     q.startLine && q.endLine && q.endLine !== q.startLine
       ? `:L${q.startLine}-${q.endLine}`
@@ -1199,24 +1777,28 @@ function formatQuoteForModel(q: QuoteRecord): string {
   const lines: string[] = [];
   const origin =
     q.source === "pdf"
-      ? `PDF 渲染视图 (第 ${q.page ?? "?"} 页)`
-      : "LaTeX 源码视图";
+      ? t("quotes.originPdf", { page: q.page ?? "?" })
+      : t("quotes.originTex");
   const lineRange =
     q.startLine && q.endLine && q.endLine !== q.startLine
       ? `L${q.startLine}-L${q.endLine}`
       : q.startLine
       ? `L${q.startLine}`
-      : "未映射行号";
+      : t("quotes.unmappedLine");
 
-  lines.push(`[LaTeX Studio ${q.comment ? "评论" : "引用"}]`);
-  lines.push(`来源: ${origin}`);
-  lines.push(`文件: ${q.file} (${lineRange})`);
-  lines.push("选中内容:");
+  lines.push(
+    t("quotes.modelHeader", {
+      kind: q.comment ? t("quotes.tagComment") : t("quotes.tagQuote"),
+    })
+  );
+  lines.push(t("quotes.modelOrigin", { origin }));
+  lines.push(t("quotes.modelFile", { file: q.file, lineRange }));
+  lines.push(t("quotes.modelSelection"));
   lines.push("```");
   lines.push(q.selectedText);
   lines.push("```");
   if (q.comment) {
-    lines.push(`用户评论: ${q.comment}`);
+    lines.push(t("quotes.modelUserComment", { comment: q.comment }));
   }
   return lines.join("\n");
 }
@@ -1237,7 +1819,9 @@ async function syncQuotesToHostAndServer() {
         })),
       });
     } catch (err) {
-      showToast(`挂载上下文失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        t("toast.updateContextFailed", { err: err instanceof Error ? err.message : String(err) })
+      );
     }
   }
   if (state.rootFile) {
@@ -1258,14 +1842,16 @@ function renderQuotesTray() {
     return;
   }
   el.quotesTray.classList.remove("hidden");
-  el.quotesCount.textContent = `已挂载到 Antigravity 对话框：${state.quotes.length} 处`;
+  el.quotesCount.textContent = t("quotes.count", { count: state.quotes.length });
   el.btnSendAllQuotes.classList.toggle("hidden", !state.canSendMessage);
-  el.quotesChips.innerHTML = "";
 
+  const frag = document.createDocumentFragment();
   for (const q of state.quotes) {
     const chip = document.createElement("div");
     chip.className = "quote-chip";
-    chip.title = `${formatQuoteLabel(q)}\n${q.comment ? `评论: ${q.comment}\n` : ""}${q.selectedText}`;
+    chip.title = `${formatQuoteLabel(q)}\n${
+      q.comment ? `${t("quotes.chipPrefixComment")}: ${q.comment}\n` : ""
+    }${q.selectedText}`;
 
     const tag = document.createElement("span");
     tag.className = "quote-chip-tag";
@@ -1278,7 +1864,7 @@ function renderQuotesTray() {
     const rm = document.createElement("button");
     rm.className = "quote-chip-rm";
     rm.textContent = "×";
-    rm.title = "移除此引用";
+    rm.title = t("quotes.removeTitle");
     rm.addEventListener("click", (e) => {
       e.stopPropagation();
       state.quotes = state.quotes.filter((item) => item.id !== q.id);
@@ -1290,8 +1876,9 @@ function renderQuotesTray() {
     });
 
     chip.append(tag, text, rm);
-    el.quotesChips.appendChild(chip);
+    frag.appendChild(chip);
   }
+  el.quotesChips.replaceChildren(frag);
 }
 
 async function addSelectionAsQuote(comment?: string) {
@@ -1312,7 +1899,7 @@ async function addSelectionAsQuote(comment?: string) {
   state.quotes.push(record);
   hidePopover();
   await syncQuotesToHostAndServer();
-  showToast(comment ? "评论已挂载到 Antigravity 对话框" : "已引用到 Antigravity 对话框");
+  showToast(comment ? t("popover.attachedCommentToast") : t("popover.attachedQuoteToast"));
 }
 
 async function sendCommentNow(comment: string) {
@@ -1327,7 +1914,7 @@ async function sendCommentNow(comment: string) {
     endLine: sel.endLine,
     page: sel.page,
     selectedText: sel.selectedText,
-    comment: comment.trim() || "请检查并优化这一处。",
+    comment: comment.trim() || t("popover.defaultComment"),
     createdAt: Date.now(),
   };
   const messageText = formatQuoteForModel(record);
@@ -1337,22 +1924,26 @@ async function sendCommentNow(comment: string) {
       role: "user",
       content: [{ type: "text", text: messageText }],
     });
-    showToast("已发送到 Antigravity 对话");
+    showToast(t("popover.sentToast"));
   } catch (err) {
-    showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`, 3000);
+    showToast(t("toast.sendFailed", { err: err instanceof Error ? err.message : String(err) }), 3000);
   }
 }
 
-// ================= UI EVENTS =================
+// ================= WORKSPACE TREE & VIEW MODES =================
 
 function hasNestedSubdirs(node: WorkspaceTreeNode | null): boolean {
   return Boolean(node?.children?.some((c) => c.type === "dir"));
 }
 
-function expandAncestorsInTree(tree: WorkspaceTreeNode | null, targetPath: string | null) {
-  if (!tree) return;
-  state.expandedDirs.add(tree.path);
-  if (!targetPath) return;
+function expandAncestorsInTree(tree: WorkspaceTreeNode | null, targetPath: string | null): boolean {
+  if (!tree) return false;
+  let changed = false;
+  if (!state.expandedDirs.has(tree.path)) {
+    state.expandedDirs.add(tree.path);
+    changed = true;
+  }
+  if (!targetPath) return changed;
 
   function dfs(node: WorkspaceTreeNode): boolean {
     if (node.type === "file") {
@@ -1362,18 +1953,21 @@ function expandAncestorsInTree(tree: WorkspaceTreeNode | null, targetPath: strin
     for (const child of node.children ?? []) {
       if (dfs(child)) found = true;
     }
-    if (found) {
+    if (found && !state.expandedDirs.has(node.path)) {
       state.expandedDirs.add(node.path);
+      changed = true;
     }
     return found;
   }
 
   dfs(tree);
+  return changed;
 }
 
-function expandAncestors(targetPath: string | null) {
-  expandAncestorsInTree(state.workspaceTree, targetPath);
-  expandAncestorsInTree(getActiveTreeRoot(), targetPath);
+function expandAncestors(targetPath: string | null): boolean {
+  const c1 = expandAncestorsInTree(state.workspaceTree, targetPath);
+  const c2 = expandAncestorsInTree(getActiveTreeRoot(), targetPath);
+  return c1 || c2;
 }
 
 function collectDirPaths(node: WorkspaceTreeNode | null, out: string[] = []): string[] {
@@ -1408,21 +2002,26 @@ function compactWorkspaceTree(node: WorkspaceTreeNode): WorkspaceTreeNode {
     return curNode;
   };
 
-  compactedChildren = compactedChildren.map((c) => (c.type === "dir" ? flattenSingleChildDirs(c) : c));
+  compactedChildren = compactedChildren.map((c) =>
+    c.type === "dir" ? flattenSingleChildDirs(c) : c
+  );
   return {
     ...node,
     children: compactedChildren,
   };
 }
 
-function buildDocumentLogicTree(projectFiles: ProjectFileItem[], rootFile: string | null): WorkspaceTreeNode | null {
+function buildDocumentLogicTree(
+  projectFiles: ProjectFileItem[],
+  rootFile: string | null
+): WorkspaceTreeNode | null {
   if (!rootFile || projectFiles.length === 0) return null;
   const slashIdx = rootFile.lastIndexOf("/");
   const rootDir = slashIdx >= 0 ? rootFile.slice(0, slashIdx) : ".";
   const rootName = rootDir.split("/").filter(Boolean).pop() || "Document";
 
   const rootNode: WorkspaceTreeNode = {
-    name: `${rootName} (文档引用树)`,
+    name: t("tree.docTreeSuffix", { name: rootName }),
     path: rootDir,
     relPath: ".",
     type: "dir",
@@ -1491,16 +2090,9 @@ function getActiveTreeRoot(): WorkspaceTreeNode | null {
   }
 }
 
-const TREE_VIEW_LABELS: Record<TreeViewMode, string> = {
-  workspace: "工作区文件",
-  compact: "精简目录",
-  document: "文档结构",
-  all: "全部文件",
-};
-
 async function switchTreeViewMode(mode: TreeViewMode) {
   state.treeViewMode = mode;
-  el.treeViewLabel.textContent = TREE_VIEW_LABELS[mode];
+  el.treeViewLabel.textContent = t(TREE_VIEW_LABEL_KEYS[mode]);
   for (const item of Array.from(el.treeViewMenu.querySelectorAll(".tree-menu-item")) as HTMLButtonElement[]) {
     const active = item.dataset.view === mode;
     item.classList.toggle("active", active);
@@ -1517,7 +2109,7 @@ async function switchTreeViewMode(mode: TreeViewMode) {
       });
       state.allFilesTree = res.workspaceTree;
     } catch (err) {
-      showToast(`加载全部文件失败: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(t("toast.loadAllTreeFailed", { err: err instanceof Error ? err.message : String(err) }));
     }
   }
 
@@ -1535,9 +2127,7 @@ function setTreeVisible(visible: boolean) {
   el.treeIconClosed.classList.toggle("hidden", visible);
   el.btnToggleTree.classList.toggle("is-open", visible);
   el.btnToggleTree.setAttribute("aria-pressed", String(visible));
-  el.btnToggleTree.title = visible
-    ? `收起工作区侧边栏 (${MOD_LABEL}B / ${MOD_LABEL}1)`
-    : `展开工作区侧边栏 (${MOD_LABEL}B / ${MOD_LABEL}1)`;
+  el.btnToggleTree.title = visible ? t("sidebar.collapseTitle") : t("sidebar.expandTitle");
   if (visible) {
     el.treePane.style.width = `${state.treeWidthPx}px`;
   }
@@ -1601,14 +2191,30 @@ function createTreeIcon(node: WorkspaceTreeNode): HTMLElement {
   }
 }
 
-function renderWorkspaceTree() {
-  el.treeContent.innerHTML = "";
-  const root = getActiveTreeRoot();
-  if (!root) return;
+function syncActiveTreeHighlight() {
+  for (const row of Array.from(el.treeContent.querySelectorAll(".tree-row")) as HTMLDivElement[]) {
+    const p = row.dataset.path;
+    const node = p ? state.treeNodeByPath.get(p) : undefined;
+    if (!node || node.type === "dir") continue;
+    const isActive = node.path === state.activeFile || node.path === state.pdfPath;
+    row.classList.toggle("active", isActive);
+  }
+}
 
-  const renderNode = (node: WorkspaceTreeNode, container: HTMLElement, isRoot = false) => {
+function renderWorkspaceTree() {
+  state.treeNodeByPath.clear();
+  const root = getActiveTreeRoot();
+  if (!root) {
+    el.treeContent.replaceChildren();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const renderNode = (node: WorkspaceTreeNode, container: Node, isRoot = false) => {
+    state.treeNodeByPath.set(node.path, node);
     const row = document.createElement("div");
     row.className = "tree-row";
+    row.dataset.path = node.path;
     if (isRoot) row.classList.add("root-dir");
     row.title = node.relPath === "." ? node.path : node.relPath;
 
@@ -1620,14 +2226,6 @@ function renderWorkspaceTree() {
       name.textContent = node.name;
 
       row.append(icon, name);
-      row.addEventListener("click", () => {
-        if (state.expandedDirs.has(node.path)) {
-          state.expandedDirs.delete(node.path);
-        } else {
-          state.expandedDirs.add(node.path);
-        }
-        renderWorkspaceTree();
-      });
       container.appendChild(row);
 
       if (expanded && node.children && node.children.length > 0) {
@@ -1643,7 +2241,6 @@ function renderWorkspaceTree() {
 
     const isActive = node.path === state.activeFile || node.path === state.pdfPath;
     if (isActive) row.classList.add("active");
-    const isBinary = isBinaryAsset(node);
     if (!node.editable && node.ext !== ".pdf") row.classList.add("muted");
 
     const icon = createTreeIcon(node);
@@ -1656,51 +2253,55 @@ function renderWorkspaceTree() {
     if (node.path === state.rootFile) {
       const badge = document.createElement("span");
       badge.className = "tree-badge";
-      badge.textContent = "main";
+      badge.textContent = t("tex.rootTag");
       row.appendChild(badge);
     }
-
-    row.addEventListener("click", () => {
-      if (node.ext === ".pdf") {
-        state.pdfPath = node.path;
-        renderWorkspaceTree();
-        void loadPdfFromServer(node.path, false);
-        showToast(`已预览 ${node.name}`, 1600);
-        return;
-      }
-      if (!isBinary) {
-        if (node.ext === ".tex" && !state.projectFiles.some((f) => f.path === node.path)) {
-          void switchProject(node.path, state.workspaceDir ?? undefined);
-          return;
-        }
-        void openEditorFile(node.path);
-        return;
-      }
-      showToast(`${node.name} 为二进制/图片资源，请点击 PDF 预览或外部查看`, 2000);
-    });
 
     container.appendChild(row);
   };
 
-  renderNode(root, el.treeContent, true);
+  renderNode(root, frag, true);
+  el.treeContent.replaceChildren(frag);
 }
 
 function populateFileSelect() {
-  el.fileSelect.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  if (state.projectFiles.length === 0 && !state.activeFile) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = t("tex.noFilePlaceholder");
+    opt.disabled = true;
+    opt.selected = true;
+    frag.appendChild(opt);
+    el.fileSelect.replaceChildren(frag);
+    return;
+  }
+
   for (const f of state.projectFiles) {
     const opt = document.createElement("option");
     opt.value = f.path;
-    const prefix = f.kind === "root" ? "★ " : f.kind === "bib" ? "📚 " : "  ";
-    opt.textContent = `${prefix}${f.relPath}`;
-    el.fileSelect.appendChild(opt);
+    const suffix =
+      f.kind === "root" ? ` (${t("tex.rootTag")})` : f.kind === "bib" ? " (bib)" : "";
+    opt.textContent = `${f.relPath}${suffix}`;
+    frag.appendChild(opt);
   }
+  if (
+    state.activeFile &&
+    !state.projectFiles.some((f) => f.path === state.activeFile)
+  ) {
+    const opt = document.createElement("option");
+    opt.value = state.activeFile;
+    opt.textContent = getRelFile(state.activeFile);
+    frag.appendChild(opt);
+  }
+  el.fileSelect.replaceChildren(frag);
   if (state.activeFile) {
     el.fileSelect.value = state.activeFile;
+    el.fileSelect.title = `${state.activeFile}\n${t("tex.fileSelectTitle")}`;
   }
 }
 
 function renderDiscoveredRoots() {
-  el.discoveredList.innerHTML = "";
   const combined = new Map<string, string>();
   for (const r of state.discoveredRoots) {
     combined.set(r.path, `${r.name} (${r.dir.split("/").slice(-2).join("/")})`);
@@ -1710,6 +2311,7 @@ function renderDiscoveredRoots() {
       combined.set(p, p.split("/").slice(-2).join("/"));
     }
   }
+  const frag = document.createDocumentFragment();
   for (const [fullPath, label] of combined.entries()) {
     const chip = document.createElement("button");
     chip.className = "discovered-chip";
@@ -1718,8 +2320,9 @@ function renderDiscoveredRoots() {
     chip.addEventListener("click", () => {
       void switchProject(fullPath);
     });
-    el.discoveredList.appendChild(chip);
+    frag.appendChild(chip);
   }
+  el.discoveredList.replaceChildren(frag);
 }
 
 async function applyStudioPayload(payload: StudioPayload) {
@@ -1743,22 +2346,21 @@ async function applyStudioPayload(payload: StudioPayload) {
     expandAncestors(payload.activeFile ?? null);
     if (!state.treeInitialized) {
       state.treeInitialized = true;
-      if (hasNestedSubdirs(state.workspaceTree) || !payload.rootFile) {
-        setTreeVisible(true);
-      } else {
-        setTreeVisible(false);
-      }
+      setTreeVisible(hasNestedSubdirs(state.workspaceTree) || !payload.rootFile);
     } else {
       el.treeCollapsedRail.classList.toggle("hidden", state.treeVisible);
     }
-    renderWorkspaceTree();
   }
 
   if (!payload.rootFile) {
+    state.rootFile = null;
+    updateProjectChipLabel();
+    populateFileSelect();
+    if (state.workspaceTree) renderWorkspaceTree();
     if (!payload.workspaceDir) {
       el.pathBar.classList.remove("hidden");
     } else {
-      showToast("已打开文件夹，请在左侧目录树中选择或新建 .tex 文件", 2600);
+      showToast(t("toast.openFolderHint"), 2600);
     }
     return;
   }
@@ -1775,14 +2377,23 @@ async function applyStudioPayload(payload: StudioPayload) {
     renderQuotesTray();
   }
 
+  updateProjectChipLabel();
   populateFileSelect();
-  renderWorkspaceTree();
   if (payload.compileResult) {
     renderDiagnostics(payload.compileResult);
   }
 
   const targetFile = payload.activeFile || payload.rootFile;
-  await openEditorFile(targetFile, payload.jumpLine ?? null, !rootChanged && targetFile === state.activeFile);
+  await openEditorFile(
+    targetFile,
+    payload.jumpLine ?? null,
+    !rootChanged && targetFile === state.activeFile,
+    true
+  );
+  if (state.workspaceTree) {
+    expandAncestors(targetFile);
+    renderWorkspaceTree();
+  }
 
   if (payload.pdfExists && payload.pdfPath) {
     const shouldReloadPdf =
@@ -1793,8 +2404,15 @@ async function applyStudioPayload(payload: StudioPayload) {
       await loadPdfFromServer(payload.pdfPath, !rootChanged);
     }
   } else {
+    cancelActivePdfRenders();
+    for (const slot of state.pageSlots) evictPageSlot(slot);
+    state.pageSlots = [];
+    state.visiblePages.clear();
     el.pdfEmpty.classList.remove("hidden");
-    el.pdfPages.innerHTML = "";
+    el.pdfPages.replaceChildren();
+    state.totalPages = 0;
+    updatePdfStatusLabel("default");
+    updateCurrentPageIndicator();
   }
 }
 
@@ -1807,9 +2425,13 @@ async function switchProject(texOrDirPath: string, workspaceDir?: string) {
     });
     el.pathBar.classList.add("hidden");
     await applyStudioPayload(payload);
-    showToast(`已打开 ${getRelFile(payload.rootFile ?? payload.workspaceDir ?? texOrDirPath)}`);
+    const openedTarget = payload.rootFile ?? payload.workspaceDir ?? texOrDirPath;
+    showToast(t("toast.opened", { name: getRelFile(openedTarget) }));
   } catch (err) {
-    showToast(`打开失败: ${err instanceof Error ? err.message : String(err)}`, 3000);
+    showToast(
+      t("toast.openFailed", { err: err instanceof Error ? err.message : String(err) }),
+      3000
+    );
   }
 }
 
@@ -1817,7 +2439,6 @@ function wireEvents() {
   // Workspace tree toggle, rail, view modes, and IDEA toolbar actions
   el.btnToggleTree.addEventListener("click", () => setTreeVisible(!state.treeVisible));
   el.treeCollapsedRail.addEventListener("click", () => setTreeVisible(true));
-  el.btnTreeClose.addEventListener("click", () => setTreeVisible(false));
   el.btnTreeRefresh.addEventListener("click", async () => {
     state.allFilesTree = null;
     const target = state.activeFile || state.workspaceDir;
@@ -1830,8 +2451,11 @@ function wireEvents() {
   });
   el.btnTreeLocate.addEventListener("click", () => {
     if (!state.activeFile) return;
-    expandAncestors(state.activeFile);
-    renderWorkspaceTree();
+    if (expandAncestors(state.activeFile)) {
+      renderWorkspaceTree();
+    } else {
+      syncActiveTreeHighlight();
+    }
     const activeRow = el.treeContent.querySelector(".tree-row.active") as HTMLElement | null;
     activeRow?.scrollIntoView({ block: "center", behavior: "smooth" });
   });
@@ -1859,6 +2483,58 @@ function wireEvents() {
     });
   }
 
+  // Single delegated click listener for the entire workspace tree
+  el.treeContent.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement | null;
+    const row = target?.closest(".tree-row") as HTMLDivElement | null;
+    const rowPath = row?.dataset.path;
+    if (!rowPath) return;
+    const node = state.treeNodeByPath.get(rowPath);
+    if (!node) return;
+
+    if (node.type === "dir") {
+      if (state.expandedDirs.has(node.path)) {
+        state.expandedDirs.delete(node.path);
+      } else {
+        state.expandedDirs.add(node.path);
+      }
+      renderWorkspaceTree();
+      return;
+    }
+
+    if (node.ext === ".pdf") {
+      state.pdfPath = node.path;
+      syncActiveTreeHighlight();
+      void loadPdfFromServer(node.path, false);
+      showToast(t("toast.previewPdf", { name: node.name }), 1600);
+      return;
+    }
+
+    if (!isBinaryAsset(node)) {
+      if (node.ext === ".tex" && !state.projectFiles.some((f) => f.path === node.path)) {
+        void switchProject(node.path, state.workspaceDir ?? undefined);
+        return;
+      }
+      void openEditorFile(node.path);
+      return;
+    }
+
+    showToast(t("toast.binaryAsset", { name: node.name }), 2000);
+  });
+
+  // Language switcher & shortcuts popover
+  el.btnLang.addEventListener("click", () => {
+    state.locale = state.locale === "zh" ? "en" : "zh";
+    state.manualLocale = true;
+    saveLocalePreference(state.locale);
+    applyI18n();
+  });
+
+  el.btnShortcuts.addEventListener("click", (e) => {
+    e.stopPropagation();
+    el.shortcutsPopover.classList.toggle("hidden");
+  });
+
   // Track which pane user is interacting with for Cmd+= / - / 0
   for (const evt of ["mouseenter", "mousedown", "focusin"] as const) {
     el.texPane.addEventListener(evt, () => {
@@ -1869,7 +2545,7 @@ function wireEvents() {
     });
   }
 
-  // TeX font-size buttons & Cmd/Ctrl + Wheel zoom
+  // TeX font-size buttons & primary-mod + Wheel zoom
   el.btnFontDec.addEventListener("click", () => setEditorFontSize(state.editorFontSize - 1));
   el.btnFontReset.addEventListener("click", () => setEditorFontSize(12.5));
   el.btnFontInc.addEventListener("click", () => setEditorFontSize(state.editorFontSize + 1));
@@ -1899,6 +2575,7 @@ function wireEvents() {
     { passive: false }
   );
 
+  // PDF wheel zoom: rAF coalescing + immediate cancellation of background in-thread renders
   el.pdfScroll.addEventListener(
     "wheel",
     (e) => {
@@ -1907,12 +2584,22 @@ function wireEvents() {
         state.lastActivePane = "pdf";
         const dy = normalizeWheelDeltaY(e);
         if (dy === 0) return;
+
+        if (!state.isPdfZooming) {
+          state.isPdfZooming = true;
+          cancelActivePdfRenders();
+        }
         const sensitivity = 0.0014;
-        const factor = Math.exp(-dy * sensitivity);
+        state.pendingZoomFactor *= Math.exp(-dy * sensitivity);
+
         const rect = el.pdfScroll.getBoundingClientRect();
-        const anchorX = e.clientX - rect.left;
-        const anchorY = e.clientY - rect.top;
-        zoomPdfByFactor(factor, false, anchorX, anchorY);
+        state.pendingZoomAnchorX = e.clientX - rect.left;
+        state.pendingZoomAnchorY = e.clientY - rect.top;
+
+        if (state.zoomRafId === null) {
+          state.zoomRafId = window.requestAnimationFrame(flushPendingPdfZoom);
+        }
+        scheduleCommitPdfZoom(false);
       }
     },
     { passive: false }
@@ -1953,9 +2640,12 @@ function wireEvents() {
       .slice(0, 8)
       .map((e) => `- ${e.file}:${e.line ?? "?"}: ${e.message}`)
       .join("\n");
-    const msg = `请修复当前 LaTeX 编译错误并重新编译：\nRoot: ${state.lastCompile.rootFile}\n${errs || state.lastCompile.logTail.slice(-1500)}`;
+    const msg = t("diag.fixPrompt", {
+      rootFile: state.lastCompile.rootFile,
+      details: errs || state.lastCompile.logTail.slice(-1500),
+    });
     await app.sendMessage({ role: "user", content: [{ type: "text", text: msg }] });
-    showToast("已将编译报错发送给 Agent 修复");
+    showToast(t("diag.sentToAgent"));
   });
 
   // Open in Antigravity native file tab
@@ -1970,7 +2660,7 @@ function wireEvents() {
         z.object({ isError: z.boolean().optional() }).passthrough()
       );
     } catch {
-      showToast("当前宿主不支持外部标签页打开");
+      showToast(t("tex.openNativeUnsupported"));
     }
   });
 
@@ -1979,16 +2669,49 @@ function wireEvents() {
   el.btnZoomOut.addEventListener("click", () => zoomPdfByFactor(1 / 1.15, true));
   el.btnZoomFit.addEventListener("click", () => resetPdfZoom());
 
-  // Track PDF scroll page indicator
-  el.pdfScroll.addEventListener("scroll", () => {
-    updateCurrentPageIndicator();
-  });
+  // Passive rAF-throttled scroll page indicator
+  el.pdfScroll.addEventListener(
+    "scroll",
+    () => {
+      if (state.scrollRafId !== null) return;
+      state.scrollRafId = window.requestAnimationFrame(() => {
+        state.scrollRafId = null;
+        updateCurrentPageIndicator();
+      });
+    },
+    { passive: true }
+  );
 
-  // 3-Pane independent resizable splitters (Tree | TeX | PDF)
-  let activeResizer: "tree" | "editor" | null = null;
+  // 3-Pane independent resizable splitters with rAF coalescing & cached rect
+  let dragContainerRect: DOMRect | null = null;
+  let pendingResizeX = 0;
+  let resizeRafId: number | null = null;
+
+  const applyPendingResize = () => {
+    resizeRafId = null;
+    if (!state.activeResizer || !dragContainerRect) return;
+    if (state.activeResizer === "tree") {
+      const widthPx = Math.max(150, Math.min(440, pendingResizeX - dragContainerRect.left));
+      state.treeWidthPx = Math.round(widthPx);
+      el.treePane.style.width = `${state.treeWidthPx}px`;
+    } else {
+      const pct = Math.max(
+        18,
+        Math.min(82, ((pendingResizeX - dragContainerRect.left) / Math.max(1, dragContainerRect.width)) * 100)
+      );
+      state.texSplitPct = Number(pct.toFixed(2));
+      el.texPane.style.flex = `0 0 ${state.texSplitPct}%`;
+    }
+  };
+
   const finishResizing = () => {
-    if (!activeResizer) return;
-    activeResizer = null;
+    if (!state.activeResizer) return;
+    if (resizeRafId !== null) {
+      window.cancelAnimationFrame(resizeRafId);
+      resizeRafId = null;
+    }
+    state.activeResizer = null;
+    dragContainerRect = null;
     el.resizerTree.classList.remove("dragging");
     el.resizerEditor.classList.remove("dragging");
     document.body.classList.remove("is-resizing");
@@ -1996,7 +2719,8 @@ function wireEvents() {
   };
 
   el.resizerTree.addEventListener("mousedown", (e) => {
-    activeResizer = "tree";
+    state.activeResizer = "tree";
+    dragContainerRect = el.workspace.getBoundingClientRect();
     el.resizerTree.classList.add("dragging");
     document.body.classList.add("is-resizing");
     e.preventDefault();
@@ -2008,7 +2732,8 @@ function wireEvents() {
   });
 
   el.resizerEditor.addEventListener("mousedown", (e) => {
-    activeResizer = "editor";
+    state.activeResizer = "editor";
+    dragContainerRect = el.splitMain.getBoundingClientRect();
     el.resizerEditor.classList.add("dragging");
     document.body.classList.add("is-resizing");
     e.preventDefault();
@@ -2020,17 +2745,10 @@ function wireEvents() {
   });
 
   window.addEventListener("mousemove", (e) => {
-    if (!activeResizer) return;
-    if (activeResizer === "tree") {
-      const rect = el.workspace.getBoundingClientRect();
-      const widthPx = Math.max(150, Math.min(440, e.clientX - rect.left));
-      state.treeWidthPx = Math.round(widthPx);
-      el.treePane.style.width = `${state.treeWidthPx}px`;
-    } else {
-      const rect = el.splitMain.getBoundingClientRect();
-      const pct = Math.max(18, Math.min(82, ((e.clientX - rect.left) / rect.width) * 100));
-      state.texSplitPct = Number(pct.toFixed(2));
-      el.texPane.style.flex = `0 0 ${state.texSplitPct}%`;
+    if (!state.activeResizer) return;
+    pendingResizeX = e.clientX;
+    if (resizeRafId === null) {
+      resizeRafId = window.requestAnimationFrame(applyPendingResize);
     }
   });
   window.addEventListener("mouseup", finishResizing);
@@ -2079,7 +2797,7 @@ function wireEvents() {
     return { page, pdfX, pdfY };
   };
 
-  // Right PDF Cmd/Ctrl + Left-Click (or Shift + Left-Click) -> SyncTeX reverse jump to left .tex
+  // Right PDF Cmd/Ctrl + Left-Click -> SyncTeX reverse jump to left .tex
   el.pdfScroll.addEventListener("mousedown", (e) => {
     if (e.button === 0 && isPrimaryMod(e) && !e.altKey) {
       const hit = getPdfHitFromMouseEvent(e);
@@ -2090,11 +2808,11 @@ function wireEvents() {
       void (async () => {
         const mapped = await resolveReverseSync(hit.page, hit.pdfX, hit.pdfY);
         if (!mapped) {
-          showToast("未检测到 SyncTeX 映射（请先重新编译）");
+          showToast(t("toast.reverseSyncMiss"));
           return;
         }
         await openEditorFile(mapped.file, mapped.line);
-        showToast(`已跳转到 ${getRelFile(mapped.file)}:L${mapped.line}`, 1600);
+        showToast(t("toast.jumpedTo", { loc: `${getRelFile(mapped.file)}:L${mapped.line}` }), 1600);
       })();
     }
   });
@@ -2121,7 +2839,10 @@ function wireEvents() {
       const rect = range.getBoundingClientRect();
       const wrapRect = wrapper.getBoundingClientRect();
       const pdfX = Math.max(0, (rect.left - wrapRect.left) / scale);
-      const pdfY = Math.max(0, (rect.top + Math.min(rect.height, 24) / 2 - wrapRect.top) / scale);
+      const pdfY = Math.max(
+        0,
+        (rect.top + Math.min(rect.height, 24) / 2 - wrapRect.top) / scale
+      );
 
       const token = ++state.selectionToken;
       const pending: PendingSelection = {
@@ -2135,7 +2856,6 @@ function wireEvents() {
       };
       showSelectionPopover(pending);
 
-      // Enrich with exact SyncTeX source file & line
       const mapped = await resolveReverseSync(page, pdfX, pdfY);
       if (mapped && token === state.selectionToken && state.pendingSelection) {
         state.pendingSelection.file = mapped.file;
@@ -2147,14 +2867,14 @@ function wireEvents() {
     }, 15);
   });
 
-  // Right PDF double-click -> SyncTeX reverse jump to left .tex + quick quote/comment for figures/equations!
+  // Right PDF double-click -> SyncTeX reverse jump + quick quote/comment
   el.pdfScroll.addEventListener("dblclick", async (e) => {
     const hit = getPdfHitFromMouseEvent(e);
     if (!hit) return;
 
     const mapped = await resolveReverseSync(hit.page, hit.pdfX, hit.pdfY);
     if (!mapped) {
-      showToast("未检测到 SyncTeX 映射（请先重新编译）");
+      showToast(t("toast.reverseSyncMiss"));
       return;
     }
 
@@ -2171,7 +2891,12 @@ function wireEvents() {
       endLine: mapped.line,
       page: hit.page,
       selectedText:
-        lineText || `[PDF 第 ${hit.page} 页位置 (${Math.round(hit.pdfX)}, ${Math.round(hit.pdfY)})]`,
+        lineText ||
+        t("popover.pdfPosFallback", {
+          page: hit.page,
+          x: Math.round(hit.pdfX),
+          y: Math.round(hit.pdfY),
+        }),
       anchorX: e.clientX,
       anchorY: e.clientY,
     });
@@ -2198,7 +2923,7 @@ function wireEvents() {
     hidePopover();
   });
   el.btnPopAttachComment.addEventListener("click", () => {
-    void addSelectionAsQuote(el.popoverTextarea.value || "请检查此处");
+    void addSelectionAsQuote(el.popoverTextarea.value || t("popover.defaultAttachComment"));
   });
   el.btnPopSendComment.addEventListener("click", () => {
     void sendCommentNow(el.popoverTextarea.value);
@@ -2216,35 +2941,44 @@ function wireEvents() {
   el.btnClearQuotes.addEventListener("click", () => {
     state.quotes = [];
     void syncQuotesToHostAndServer();
-    showToast("已清空挂载引用");
+    showToast(t("quotes.clearToast"));
   });
   el.btnSendAllQuotes.addEventListener("click", async () => {
     if (state.quotes.length === 0 || !state.canSendMessage) return;
-    const body = state.quotes.map((q, idx) => `### 第 ${idx + 1} 处\n${formatQuoteForModel(q)}`).join("\n\n");
-    const prompt = `请根据以下 ${state.quotes.length} 处 LaTeX 引用/评论进行检查与修改：\n\n${body}`;
+    const body = state.quotes
+      .map((q, idx) => `${t("quotes.itemHeader", { index: idx + 1 })}\n${formatQuoteForModel(q)}`)
+      .join("\n\n");
+    const prompt = t("quotes.sendAllPrompt", { count: state.quotes.length, body });
     await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
     state.quotes = [];
     await syncQuotesToHostAndServer();
-    showToast("已发送全部引用/评论到 Antigravity 对话");
+    showToast(t("quotes.sendAllToast"));
   });
 
-  // Dismiss popover & tree menu when clicking outside
+  // Dismiss popovers & menus when clicking outside
   document.addEventListener("mousedown", (e) => {
-    const t = e.target as HTMLElement | null;
-    if (!t) return;
-    if (!el.popover.classList.contains("hidden") && !el.popover.contains(t)) {
+    const tNode = e.target as HTMLElement | null;
+    if (!tNode) return;
+    if (!el.popover.classList.contains("hidden") && !el.popover.contains(tNode)) {
       hidePopover();
     }
     if (
       !el.treeViewMenu.classList.contains("hidden") &&
-      !el.treeViewMenu.contains(t) &&
-      !el.btnTreeView.contains(t)
+      !el.treeViewMenu.contains(tNode) &&
+      !el.btnTreeView.contains(tNode)
     ) {
       el.treeViewMenu.classList.add("hidden");
     }
+    if (
+      !el.shortcutsPopover.classList.contains("hidden") &&
+      !el.shortcutsPopover.contains(tNode) &&
+      !el.btnShortcuts.contains(tNode)
+    ) {
+      el.shortcutsPopover.classList.add("hidden");
+    }
   });
 
-  // Modifier-key cursor feedback, zoom/sidebar shortcuts & Escape
+  // Strict per-OS modifier cursor feedback, zoom/sidebar shortcuts & Escape
   window.addEventListener("keydown", (e) => {
     if (isPrimaryModKey(e.key)) {
       document.body.classList.add("mod-key-held");
@@ -2254,6 +2988,7 @@ function wireEvents() {
       hidePopover();
       el.diagDrawer.classList.add("hidden");
       el.treeViewMenu.classList.add("hidden");
+      el.shortcutsPopover.classList.add("hidden");
       return;
     }
     if (isPrimaryMod(e) && !e.altKey) {
@@ -2298,9 +3033,15 @@ function wireEvents() {
     }
   });
 
-  // Re-fit PDF on pane resize
+  // Re-fit PDF on pane resize (skipped while dragging splitters)
   new ResizeObserver(() => {
-    if (state.zoomMode !== "fit" || (!state.pdfDoc && !state.pdfBytes)) return;
+    if (
+      state.activeResizer !== null ||
+      state.zoomMode !== "fit" ||
+      (!state.pdfDoc && !state.pdfBytes)
+    ) {
+      return;
+    }
     fitPdfInPlace(false);
   }).observe(el.pdfScroll);
 }
@@ -2309,7 +3050,18 @@ function wireEvents() {
 
 function startPolling() {
   window.setInterval(async () => {
-    if (document.hidden || state.compiling || !state.rootFile || !state.activeFile) return;
+    if (
+      document.hidden ||
+      state.compiling ||
+      state.isPdfZooming ||
+      state.activeResizer !== null ||
+      state.pollInFlight ||
+      !state.rootFile ||
+      !state.activeFile
+    ) {
+      return;
+    }
+    state.pollInFlight = true;
     try {
       const poll = await callTool<{
         activeFileMtimeMs: number | null;
@@ -2323,7 +3075,6 @@ function startPolling() {
 
       state.synctexExists = poll.synctexExists;
 
-      // Agent edited the currently open .tex file -> reload cleanly if user has no unsaved edits
       if (
         !state.dirty &&
         poll.activeFileMtimeMs !== null &&
@@ -2333,7 +3084,6 @@ function startPolling() {
         await openEditorFile(state.activeFile, null, true);
       }
 
-      // Agent or external tool recompiled PDF -> live refresh right pane preserving scroll!
       if (
         poll.pdfExists &&
         state.pdfPath &&
@@ -2345,34 +3095,22 @@ function startPolling() {
       }
     } catch {
       // ignore transient poll errors
+    } finally {
+      state.pollInFlight = false;
     }
-  }, 2000);
+  }, 3000);
 }
 
 // ================= BOOTSTRAP =================
 
-function applyPlatformShortcutHints() {
-  if (IS_MAC) return;
-  for (const node of Array.from(document.querySelectorAll("[title]")) as HTMLElement[]) {
-    if (node.title.includes("⌘")) {
-      node.title = node.title.replace(/⌘⌥/g, "Ctrl+Alt+").replace(/⌘/g, "Ctrl+");
-    }
-  }
-  for (const node of Array.from(document.querySelectorAll(".hint-text")) as HTMLElement[]) {
-    if (node.textContent && node.textContent.includes("⌘")) {
-      node.textContent = node.textContent.replace(/⌘/g, "Ctrl+");
-    }
-  }
-}
-
 async function bootstrap() {
-  applyPlatformShortcutHints();
+  applyI18n();
   initEditor("");
   wireEvents();
 
   // Register MCP App handlers BEFORE connect()
   app.ontoolinput = () => {
-    el.pdfStatusLabel.textContent = "正在加载 LaTeX 项目…";
+    updatePdfStatusLabel("projectLoading");
   };
 
   app.ontoolresult = (result) => {
@@ -2383,11 +3121,11 @@ async function bootstrap() {
   };
 
   app.onhostcontextchanged = (ctx) => {
-    applyTheme(ctx);
+    applyHostContext(ctx);
   };
 
   await app.connect();
-  applyTheme(app.getHostContext());
+  applyHostContext(app.getHostContext());
 
   const caps = app.getHostCapabilities();
   state.canSendMessage = Boolean(caps?.message);

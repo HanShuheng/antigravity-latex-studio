@@ -12,9 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support `Cmd/Ctrl + Left-Click` bidirectional SyncTeX jump in both `.tex` and PDF panes (plus `Cmd/Ctrl + Option/Alt + J` forward sync and `Cmd/Ctrl + Shift + Left-Click` Skim-style PDF reverse sync), with pointer-cursor feedback while holding `Cmd`/`Ctrl`.
 - Support opening an entire workspace folder in `open_latex_studio` / `app_open_project` and browsing `.tex`, `.bib`, style, figure, and `.pdf` files in a collapsible left-hand Workspace File Tree (`工作区`) that filters out LaTeX build artifacts.
 - Add independent 3-pane draggable splitters (`Tree | TeX | PDF`), `Cmd/Ctrl + B` / `Cmd/Ctrl + 1` sidebar collapse with a clickable left-edge expand rail and two-state open/collapsed toolbar icon, `Cmd/Ctrl + Mouse Wheel` and `Cmd/Ctrl + = / - / 0` independent zoom for `.tex` font size and PDF preview, plus 4 IntelliJ IDEA-inspired tree view modes (`Workspace Files`, `Compact Middle Folders`, `Document Structure`, `All Files`) and Locate/Expand All/Collapse All actions.
+- Streamline and deduplicate the top toolbar and pane headers into 3 clear zones (workspace toggle + project chip on the left; unified engine + compile pill, auto-compile toggle, and diagnostics status in the center; language switch and `?` shortcuts popover on the right), moving `.tex` file selection & Sync PDF into the TeX header and page indicator & PDF zoom into the PDF header.
+- Add full Chinese/English UI internationalization (`src/app/i18n.ts`) that automatically follows the host/device locale (`zh` / `en`) and supports manual switching in the top bar.
 
-### Fixed
+### Performance & Fixes
 
+- Eliminate progressive PDF zoom lag on multi-page manuscripts by isolating page shells with CSS `contain: strict`, driving live wheel zoom via GPU transforms + `requestAnimationFrame` coalescing without updating `--scale-factor` during drag/wheel, bounding active rendered pages (LRU eviction of offscreen canvases, `page.cleanup()`, and a 4.5M-pixel HiDPI canvas budget), serializing a priority visible-first render queue with immediate `RenderTask.cancel()` interruption, and updating `TextLayer` in place via `TextLayer.update()`.
+- Optimize LaTeX CodeMirror tokenization with single-character dispatch and batch plain/math text consumption, delegate workspace tree clicks with `DocumentFragment` rendering, parallelize chunked PDF transfers, and avoid layout-thrashing forced reflows across splitter drag and scroll handlers.
+- Cache TeX toolchain path discovery (60s TTL), read `.tex` headers instead of full files during root/engine discovery, eliminate redundant `existsSync`/`statSync` calls and double `state.json` reads, and add `mtimeMs`-validated caching for the single-file UI resource on the MCP server.
 - Smooth 60fps real-time PDF wheel zoom with cursor-anchored visual scaling, damped wheel sensitivity, and flicker-free offscreen HiDPI canvas swap.
 - Strictly enforce a single primary modifier per OS (`Cmd` only on macOS, `Ctrl` only on Windows/Linux) for wheel zoom, SyncTeX click jumps, and keyboard shortcuts.
 

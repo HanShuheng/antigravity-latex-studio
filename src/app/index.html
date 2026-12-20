@@ -8,10 +8,16 @@
   </head>
   <body>
     <div id="app" class="studio-root">
-      <!-- Top Toolbar -->
+      <!-- Top Toolbar: 3-zone streamlined layout -->
       <header class="toolbar">
         <div class="toolbar-left">
-          <button id="btn-toggle-tree" class="ghost-btn sidebar-toggle-btn" aria-pressed="false" title="展开工作区侧边栏 (⌘B / ⌘1)">
+          <button
+            id="btn-toggle-tree"
+            class="ghost-btn sidebar-toggle-btn"
+            aria-pressed="false"
+            data-i18n-title="sidebar.expandTitle"
+            title="展开工作区侧边栏 (⌘B / ⌘1)"
+          >
             <svg id="tree-icon-open" class="sidebar-state-icon hidden" viewBox="0 0 18 18" width="15" height="15" fill="none">
               <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
               <path d="M4.4 3h2.6v12H4.4A2.4 2.4 0 0 1 2 12.6V5.4A2.4 2.4 0 0 1 4.4 3z" fill="currentColor"/>
@@ -20,38 +26,53 @@
               <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
               <line x1="6.8" y1="3.4" x2="6.8" y2="14.6" stroke="currentColor" stroke-width="1.6"/>
             </svg>
-            <span>工作区</span>
           </button>
-          <select id="file-select" class="select-control file-select" title="切换项目 .tex 文件"></select>
-          <button id="btn-open-path" class="icon-btn" title="打开项目文件夹或指定 .tex 文件路径">📂</button>
-          <select id="engine-select" class="select-control engine-select" title="选择编译引擎">
-            <option value="auto">Auto</option>
-            <option value="xelatex">XeLaTeX</option>
-            <option value="pdflatex">pdfLaTeX</option>
-            <option value="lualatex">LuaLaTeX</option>
-            <option value="tectonic">Tectonic</option>
-          </select>
-          <button id="btn-compile" class="primary-btn" title="保存并编译 (⌘S)">
-            <span id="compile-spinner" class="spinner hidden"></span>
-            <span id="compile-label">编译</span>
-          </button>
-          <label class="toggle-chip" title="编辑暂停或保存后自动重新编译">
-            <input type="checkbox" id="chk-autocompile" checked />
-            <span>自动编译</span>
-          </label>
-          <button id="btn-forward-sync" class="ghost-btn" title="将左侧当前光标行同步定位到右侧 PDF (⌘⌥J / ⌘J)">
-            ⇄ 定位PDF
+          <button
+            id="btn-open-path"
+            class="ghost-btn project-chip-btn"
+            data-i18n-title="toolbar.openProjectTitle"
+            title="打开工作区文件夹或指定 .tex 文件路径"
+          >
+            <svg class="project-chip-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M1.8 4.2A1.4 1.4 0 0 1 3.2 2.8h2.8l1.2 1.4h5.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4z"/>
+            </svg>
+            <span id="project-chip-label" class="project-chip-label" data-i18n="toolbar.openProject">打开项目</span>
           </button>
         </div>
 
-        <div class="toolbar-right">
-          <button id="btn-diag-badge" class="status-pill hidden" title="查看编译诊断详情"></button>
-          <div class="zoom-group">
-            <button id="btn-zoom-out" class="icon-btn" title="缩小">−</button>
-            <button id="btn-zoom-fit" class="ghost-btn zoom-label" title="自适应右侧栏宽度">适应</button>
-            <button id="btn-zoom-in" class="icon-btn" title="放大">+</button>
+        <div class="toolbar-center">
+          <div class="build-group">
+            <select id="engine-select" class="select-control engine-select" data-i18n-title="toolbar.engineTitle" title="选择编译引擎">
+              <option value="auto">Auto</option>
+              <option value="xelatex">XeLaTeX</option>
+              <option value="pdflatex">pdfLaTeX</option>
+              <option value="lualatex">LuaLaTeX</option>
+              <option value="tectonic">Tectonic</option>
+            </select>
+            <button id="btn-compile" class="primary-btn" data-i18n-title="toolbar.compileTitle" title="保存并编译 (⌘S)">
+              <span id="compile-spinner" class="spinner hidden"></span>
+              <svg id="compile-icon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
+                <path d="M4.2 3.1a.6.6 0 0 1 .9-.5l7.5 4.9a.6.6 0 0 1 0 1l-7.5 4.9a.6.6 0 0 1-.9-.5V3.1z"/>
+              </svg>
+              <span id="compile-label" data-i18n="toolbar.compile">编译</span>
+            </button>
           </div>
-          <span id="page-indicator" class="page-indicator">0 / 0</span>
+          <label class="toggle-chip" data-i18n-title="toolbar.autocompileTitle" title="编辑暂停或保存后自动重新编译">
+            <input type="checkbox" id="chk-autocompile" checked />
+            <span data-i18n="toolbar.autocompile">自动编译</span>
+          </label>
+          <button id="btn-diag-badge" class="status-pill hidden" data-i18n-title="toolbar.diagBadgeTitle" title="查看编译诊断详情"></button>
+        </div>
+
+        <div class="toolbar-right">
+          <button id="btn-lang" class="ghost-btn lang-btn" data-i18n-title="toolbar.langToggleTitle" title="Switch to English">EN</button>
+          <button id="btn-shortcuts" class="icon-btn" data-i18n-title="toolbar.shortcutsTitle" title="快捷键与操作指南">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.5c0 1.2-1.6 1.5-1.6 2.5"/>
+              <circle cx="8" cy="11.6" r="0.6" fill="currentColor" stroke="none"/>
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -61,31 +82,38 @@
           id="path-input"
           type="text"
           class="path-input"
+          data-i18n-placeholder="pathBar.placeholder"
           placeholder="输入项目文件夹路径或 .tex 文件绝对路径..."
         />
-        <button id="btn-path-go" class="primary-btn small">打开</button>
-        <button id="btn-path-close" class="icon-btn">✕</button>
+        <button id="btn-path-go" class="primary-btn small" data-i18n="pathBar.open">打开</button>
+        <button id="btn-path-close" class="icon-btn" data-i18n-title="common.close" title="关闭">✕</button>
         <div id="discovered-list" class="discovered-list"></div>
       </div>
 
       <!-- Diagnostics Drawer (collapsible) -->
       <div id="diag-drawer" class="diag-drawer hidden">
         <div class="diag-header">
-          <span id="diag-title">编译诊断</span>
+          <span id="diag-title" data-i18n="diag.titleDefault">编译诊断</span>
           <div class="diag-actions">
-            <button id="btn-fix-errors" class="primary-btn small">让 Agent 修复报错</button>
-            <button id="btn-toggle-log" class="ghost-btn small">完整日志</button>
-            <button id="btn-diag-close" class="icon-btn">✕</button>
+            <button id="btn-fix-errors" class="primary-btn small" data-i18n="diag.fixWithAgent">让 Agent 修复报错</button>
+            <button id="btn-toggle-log" class="ghost-btn small" data-i18n="diag.fullLog">完整日志</button>
+            <button id="btn-diag-close" class="icon-btn" data-i18n-title="common.close" title="关闭">✕</button>
           </div>
         </div>
         <div id="diag-list" class="diag-list"></div>
         <pre id="diag-log" class="diag-log hidden"></pre>
       </div>
 
+      <!-- Shortcuts & Interaction Guide Popover -->
+      <div id="shortcuts-popover" class="shortcuts-popover hidden">
+        <div class="shortcuts-header" data-i18n="shortcuts.header">快捷键与操作指南</div>
+        <div id="shortcuts-list" class="shortcuts-list"></div>
+      </div>
+
       <!-- Main 3-Pane Split Workspace -->
       <main id="workspace" class="workspace">
         <!-- Slim left rail shown when workspace tree is collapsed -->
-        <button id="tree-collapsed-rail" class="tree-collapsed-rail hidden" title="展开工作区侧边栏 (⌘B / ⌘1)">
+        <button id="tree-collapsed-rail" class="tree-collapsed-rail hidden" data-i18n-title="sidebar.expandTitle" title="展开工作区侧边栏 (⌘B / ⌘1)">
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
         </button>
 
@@ -93,59 +121,53 @@
         <aside id="tree-pane" class="tree-pane hidden">
           <div class="tree-header">
             <div class="tree-view-switcher">
-              <button id="btn-tree-view" class="tree-view-btn" title="切换工作区显示方式 (IDEA 风格)">
-                <span id="tree-view-label">工作区文件</span>
+              <button id="btn-tree-view" class="tree-view-btn" data-i18n-title="tree.viewSwitchTitle" title="切换工作区显示方式 (IDEA 风格)">
+                <span id="tree-view-label" data-i18n="tree.mode.workspace">工作区文件</span>
                 <svg class="tree-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
               </button>
               <div id="tree-view-menu" class="tree-view-menu hidden">
                 <button class="tree-menu-item active" data-view="workspace">
                   <span class="tree-menu-check">✓</span>
                   <span class="tree-menu-text">
-                    <strong>工作区文件</strong>
-                    <small>标准目录树（过滤编译临时文件）</small>
+                    <strong data-i18n="tree.mode.workspace">工作区文件</strong>
+                    <small data-i18n="tree.mode.workspaceDesc">标准目录树（过滤编译临时文件）</small>
                   </span>
                 </button>
                 <button class="tree-menu-item" data-view="compact">
                   <span class="tree-menu-check"></span>
                   <span class="tree-menu-text">
-                    <strong>精简目录</strong>
-                    <small>折叠单层中间目录（IDEA Compact）</small>
+                    <strong data-i18n="tree.mode.compact">精简目录</strong>
+                    <small data-i18n="tree.mode.compactDesc">折叠单层中间目录（IDEA Compact）</small>
                   </span>
                 </button>
                 <button class="tree-menu-item" data-view="document">
                   <span class="tree-menu-check"></span>
                   <span class="tree-menu-text">
-                    <strong>文档结构</strong>
-                    <small>按主文档 \subfile / \input 逻辑树</small>
+                    <strong data-i18n="tree.mode.document">文档结构</strong>
+                    <small data-i18n="tree.mode.documentDesc">按主文档 \subfile / \input 逻辑树</small>
                   </span>
                 </button>
                 <button class="tree-menu-item" data-view="all">
                   <span class="tree-menu-check"></span>
                   <span class="tree-menu-text">
-                    <strong>全部文件</strong>
-                    <small>含 .aux / .log / .gitignore 等全部文件</small>
+                    <strong data-i18n="tree.mode.all">全部文件</strong>
+                    <small data-i18n="tree.mode.allDesc">含 .aux / .log / .gitignore 等全部文件</small>
                   </span>
                 </button>
               </div>
             </div>
             <div class="tree-header-actions">
-              <button id="btn-tree-locate" class="icon-btn" title="定位当前打开文件">
+              <button id="btn-tree-locate" class="icon-btn" data-i18n-title="tree.locateTitle" title="定位当前打开文件">
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3.5"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/></svg>
               </button>
-              <button id="btn-tree-expand-all" class="icon-btn" title="全部展开">
+              <button id="btn-tree-expand-all" class="icon-btn" data-i18n-title="tree.expandAllTitle" title="全部展开">
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4-3 4 3M4 10l4 3 4-3"/></svg>
               </button>
-              <button id="btn-tree-collapse-all" class="icon-btn" title="全部折叠">
+              <button id="btn-tree-collapse-all" class="icon-btn" data-i18n-title="tree.collapseAllTitle" title="全部折叠">
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3.5l4 3 4-3M4 12.5l4-3 4 3"/></svg>
               </button>
-              <button id="btn-tree-refresh" class="icon-btn" title="刷新工作区目录">
+              <button id="btn-tree-refresh" class="icon-btn" data-i18n-title="tree.refreshTitle" title="刷新工作区目录">
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 3.2v2.9h-2.9"/></svg>
-              </button>
-              <button id="btn-tree-close" class="icon-btn" title="收起侧边栏 (⌘B / ⌘1)">
-                <svg viewBox="0 0 18 18" width="14" height="14" fill="none">
-                  <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.5"/>
-                  <path d="M4.4 3h2.6v12H4.4A2.4 2.4 0 0 1 2 12.6V5.4A2.4 2.4 0 0 1 4.4 3z" fill="currentColor"/>
-                </svg>
               </button>
             </div>
           </div>
@@ -153,7 +175,7 @@
         </aside>
 
         <!-- Splitter 1: Tree | Main -->
-        <div id="resizer-tree" class="resizer hidden" title="拖拽调整工作区宽度（双击重置）"></div>
+        <div id="resizer-tree" class="resizer hidden"></div>
 
         <!-- Right 2-Pane Area: TeX | PDF -->
         <div id="split-main" class="split-main">
@@ -161,18 +183,26 @@
           <section id="tex-pane" class="pane tex-pane">
             <div class="pane-header">
               <div class="pane-title">
-                <span id="active-file-label" class="mono-label">未打开文件</span>
-                <span id="dirty-dot" class="dirty-dot hidden" title="有未保存修改">●</span>
+                <select id="file-select" class="pane-file-select" data-i18n-title="tex.fileSelectTitle" title="切换项目 .tex 文件"></select>
+                <span id="dirty-dot" class="dirty-dot hidden" data-i18n-title="tex.dirtyTitle" title="有未保存修改">●</span>
               </div>
               <div class="pane-actions">
-                <div class="font-size-group" title="调整 TeX 字号 (⌘+滚轮 / ⌘+± / ⌘+0)">
-                  <button id="btn-font-dec" class="icon-btn tiny-icon" title="缩小 TeX 字号">A−</button>
-                  <button id="btn-font-reset" class="ghost-btn tiny font-size-label" title="重置 TeX 字号 (⌘0)">12.5</button>
-                  <button id="btn-font-inc" class="icon-btn tiny-icon" title="放大 TeX 字号">A+</button>
+                <button id="btn-forward-sync" class="ghost-btn tiny sync-pdf-btn" data-i18n-title="tex.forwardSyncTitle" title="将左侧当前光标行同步定位到右侧 PDF (⌘⌥J / ⌘J)">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.5 8h10M9 4.5L12.5 8 9 11.5"/>
+                  </svg>
+                  <span data-i18n="tex.forwardSyncLabel">定位 PDF</span>
+                </button>
+                <div class="font-size-group">
+                  <button id="btn-font-dec" class="icon-btn tiny-icon" data-i18n-title="tex.fontDecTitle" title="缩小 TeX 字号 (⌘- / ⌘滚轮)">A−</button>
+                  <button id="btn-font-reset" class="ghost-btn tiny font-size-label" data-i18n-title="tex.fontResetTitle" title="重置 TeX 字号 (⌘0)">12.5</button>
+                  <button id="btn-font-inc" class="icon-btn tiny-icon" data-i18n-title="tex.fontIncTitle" title="放大 TeX 字号 (⌘+ / ⌘滚轮)">A+</button>
                 </div>
-                <span class="hint-text">⌘+左键跳 PDF · ⌘+滚轮缩放</span>
-                <button id="btn-open-native" class="ghost-btn tiny" title="在 Antigravity 编辑器标签页中打开">
-                  外部打开
+                <button id="btn-open-native" class="icon-btn tiny-icon" data-i18n-title="tex.openNativeTitle" title="在 Antigravity 编辑器标签页中打开">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M6.5 3.5H3.8a1.3 1.3 0 0 0-1.3 1.3v7.4a1.3 1.3 0 0 0 1.3 1.3h7.4a1.3 1.3 0 0 0 1.3-1.3V9.5"/>
+                    <path d="M9.5 2.5h4v4M13.3 2.7L7.5 8.5"/>
+                  </svg>
                 </button>
               </div>
             </div>
@@ -180,21 +210,26 @@
           </section>
 
           <!-- Splitter 2: TeX | PDF -->
-          <div id="resizer-editor" class="resizer" title="拖拽调整源码与 PDF 占比（双击重置）"></div>
+          <div id="resizer-editor" class="resizer"></div>
 
           <!-- Pane 3: Live PDF Preview -->
           <section id="pdf-pane" class="pane pdf-pane">
             <div class="pane-header">
               <div class="pane-title">
-                <span id="pdf-status-label" class="mono-label">PDF 实时渲染</span>
+                <span id="pdf-status-label" class="mono-label" data-i18n="pdf.statusDefault">PDF 实时预览</span>
               </div>
               <div class="pane-actions">
-                <span class="hint-text">⌘+左键/双击跳源码 · ⌘+滚轮缩放 · 划词引用/评论</span>
+                <span id="page-indicator" class="page-indicator">0 / 0</span>
+                <div class="zoom-group">
+                  <button id="btn-zoom-out" class="icon-btn tiny-icon" data-i18n-title="pdf.zoomOutTitle" title="缩小 PDF (⌘- / ⌘滚轮)">−</button>
+                  <button id="btn-zoom-fit" class="ghost-btn tiny zoom-label" data-i18n-title="pdf.zoomFitTitle" title="自适应右侧栏宽度 (⌘0)">适应</button>
+                  <button id="btn-zoom-in" class="icon-btn tiny-icon" data-i18n-title="pdf.zoomInTitle" title="放大 PDF (⌘+ / ⌘滚轮)">+</button>
+                </div>
               </div>
             </div>
             <div id="pdf-scroll" class="pdf-scroll">
               <div id="pdf-empty" class="empty-state">
-                <p>打开或编译 `.tex` 文件后，此处将实时渲染 PDF。</p>
+                <p data-i18n="pdf.empty">打开或编译 .tex 文件后，此处将实时渲染 PDF。</p>
               </div>
               <div id="pdf-pages" class="pdf-pages"></div>
             </div>
@@ -207,8 +242,8 @@
         <div class="quotes-tray-header">
           <span id="quotes-count" class="quotes-count">已挂载到对话框：0 处</span>
           <div class="quotes-tray-actions">
-            <button id="btn-send-all-quotes" class="primary-btn small">一键全部发送到对话</button>
-            <button id="btn-clear-quotes" class="ghost-btn small">清空</button>
+            <button id="btn-send-all-quotes" class="primary-btn small" data-i18n="quotes.sendAll">一键全部发送到对话</button>
+            <button id="btn-clear-quotes" class="ghost-btn small" data-i18n="quotes.clear">清空</button>
           </div>
         </div>
         <div id="quotes-chips" class="quotes-chips"></div>
@@ -219,14 +254,14 @@
         <div class="popover-bar">
           <span id="popover-loc" class="popover-loc"></span>
           <div class="popover-btns">
-            <button id="btn-pop-quote" class="pop-btn primary" title="作为引用标签挂载到 Antigravity 输入框">
+            <button id="btn-pop-quote" class="pop-btn primary" data-i18n="popover.quote" data-i18n-title="popover.quoteTitle" title="作为引用标签挂载到 Antigravity 输入框">
               引用
             </button>
-            <button id="btn-pop-comment" class="pop-btn" title="添加评论并发送或挂载到 Antigravity">
+            <button id="btn-pop-comment" class="pop-btn" data-i18n="popover.comment" data-i18n-title="popover.commentTitle" title="添加评论并发送或挂载到 Antigravity">
               评论
             </button>
-            <button id="btn-pop-jump" class="pop-btn" title="同步定位到另一侧">定位</button>
-            <button id="btn-pop-close" class="pop-btn subtle">✕</button>
+            <button id="btn-pop-jump" class="pop-btn" data-i18n-title="popover.jumpTitle" title="同步定位到另一侧">定位</button>
+            <button id="btn-pop-close" class="pop-btn subtle" data-i18n-title="common.close" title="关闭">✕</button>
           </div>
         </div>
         <div id="popover-comment-box" class="popover-comment-box hidden">
@@ -235,11 +270,12 @@
             id="popover-textarea"
             class="popover-textarea"
             rows="2"
+            data-i18n-placeholder="popover.textareaPlaceholder"
             placeholder="输入评论或修改要求… (⌘Enter 直接发送到对话)"
           ></textarea>
           <div class="popover-comment-actions">
-            <button id="btn-pop-attach-comment" class="ghost-btn small">加入引用队列</button>
-            <button id="btn-pop-send-comment" class="primary-btn small">立即发送到对话</button>
+            <button id="btn-pop-attach-comment" class="ghost-btn small" data-i18n="popover.attachComment">加入引用队列</button>
+            <button id="btn-pop-send-comment" class="primary-btn small" data-i18n="popover.sendComment">立即发送到对话</button>
           </div>
         </div>
       </div>

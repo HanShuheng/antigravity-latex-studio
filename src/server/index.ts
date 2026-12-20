@@ -97,12 +97,21 @@ function isInsideDir(childPath: string, parentDir: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+function statSafe(p: string): fs.Stats | null {
+  try {
+    return fs.statSync(p);
+  } catch {
+    return null;
+  }
+}
+
 function recordRecentProject(
   rootFile: string | null,
   activeFile?: string | null,
-  workspaceDir?: string | null
+  workspaceDir?: string | null,
+  existingState?: PersistedState
 ): PersistedState {
-  const state = loadState();
+  const state = existingState ?? loadState();
   if (workspaceDir) state.lastWorkspaceDir = path.resolve(workspaceDir);
   if (rootFile) {
     state.lastRootFile = rootFile;
@@ -114,6 +123,23 @@ function recordRecentProject(
   if (activeFile) state.lastActiveFile = activeFile;
   saveState(state);
   return state;
+}
+
+let cachedHtmlPath: string | null = null;
+let cachedHtmlMtimeMs = -1;
+let cachedHtmlText = "";
+
+function readAppHtmlCached(): string {
+  const htmlPath = resolveAppHtmlPath();
+  const stat = statSafe(htmlPath);
+  if (stat && htmlPath === cachedHtmlPath && stat.mtimeMs === cachedHtmlMtimeMs && cachedHtmlText) {
+    return cachedHtmlText;
+  }
+  const html = fs.readFileSync(htmlPath, "utf8");
+  cachedHtmlPath = htmlPath;
+  cachedHtmlMtimeMs = stat ? stat.mtimeMs : Date.now();
+  cachedHtmlText = html;
+  return html;
 }
 
 function resolveAppHtmlPath(): string {
@@ -176,23 +202,26 @@ function buildStudioPayload(options: {
   compileResult?: CompileResult | null;
 }) {
   const state = loadState();
+  const wsStat = options.workspaceDir ? statSafe(options.workspaceDir) : null;
+  const rootStat = options.rootFile ? statSafe(options.rootFile) : null;
   const resolvedWorkspace =
-    options.workspaceDir && fs.existsSync(options.workspaceDir) && fs.statSync(options.workspaceDir).isDirectory()
+    wsStat && wsStat.isDirectory() && options.workspaceDir
       ? path.resolve(options.workspaceDir)
-      : options.rootFile && fs.existsSync(options.rootFile)
+      : rootStat && options.rootFile
       ? path.dirname(path.resolve(options.rootFile))
       : null;
   const workspaceTree: WorkspaceTreeNode | null = resolvedWorkspace
     ? buildWorkspaceTree(resolvedWorkspace)
     : null;
 
-  if (!options.rootFile || !fs.existsSync(options.rootFile)) {
-    const updatedState = recordRecentProject(null, options.activeFile, resolvedWorkspace);
+  if (!options.rootFile || !rootStat) {
+    const activeExists = options.activeFile ? statSafe(options.activeFile) : null;
+    const updatedState = recordRecentProject(null, options.activeFile, resolvedWorkspace, state);
     return {
       workspaceDir: resolvedWorkspace,
       workspaceTree,
       rootFile: null,
-      activeFile: options.activeFile && fs.existsSync(options.activeFile) ? path.resolve(options.activeFile) : null,
+      activeFile: options.activeFile && activeExists ? path.resolve(options.activeFile) : null,
       jumpLine: null,
       engine: "xelatex",
       projectFiles: [],
@@ -214,14 +243,15 @@ function buildStudioPayload(options: {
   const pdfPath = path.join(rootDir, `${stem}.pdf`);
   const synctexPath = path.join(rootDir, `${stem}.synctex.gz`);
   const projectFiles = discoverProjectFiles(rootFile);
+  const activeStat = options.activeFile ? statSafe(options.activeFile) : null;
   const activeFile =
-    options.activeFile && fs.existsSync(options.activeFile)
+    options.activeFile && activeStat
       ? path.resolve(options.activeFile)
       : rootFile;
-  const pdfExists = fs.existsSync(pdfPath);
-  const pdfStat = pdfExists ? fs.statSync(pdfPath) : null;
+  const pdfStat = statSafe(pdfPath);
+  const pdfExists = pdfStat !== null && pdfStat.isFile();
 
-  const updatedState = recordRecentProject(rootFile, activeFile, resolvedWorkspace);
+  const updatedState = recordRecentProject(rootFile, activeFile, resolvedWorkspace, state);
 
   return {
     workspaceDir: resolvedWorkspace,
@@ -229,7 +259,7 @@ function buildStudioPayload(options: {
     rootFile,
     activeFile,
     jumpLine: options.jumpLine ?? null,
-    engine: detectPreferredEngine(rootFile),
+    engine: detectPreferredEngine(rootFile, projectFiles),
     projectFiles,
     discoveredRoots: options.discoveredRoots,
     recentProjects: updatedState.recentProjects,
@@ -237,7 +267,7 @@ function buildStudioPayload(options: {
     pdfExists,
     pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
     pdfSize: pdfStat ? pdfStat.size : null,
-    synctexExists: fs.existsSync(synctexPath),
+    synctexExists: statSafe(synctexPath) !== null,
     compileResult: options.compileResult ?? null,
     quotes: updatedState.quotesByRoot[rootFile] ?? [],
   };
@@ -270,8 +300,7 @@ registerAppResource(
     },
   },
   async () => {
-    const htmlPath = resolveAppHtmlPath();
-    const html = fs.readFileSync(htmlPath, "utf8");
+    const html = readAppHtmlCached();
     return {
       contents: [
         {
@@ -615,14 +644,14 @@ registerAppTool(
   },
   async ({ file_path }) => {
     const abs = path.resolve(file_path);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    const stat = statSafe(abs);
+    if (!stat || !stat.isFile()) {
       return {
         isError: true,
         content: [{ type: "text", text: `File not found: ${abs}` }],
       };
     }
     const content = fs.readFileSync(abs, "utf8");
-    const stat = fs.statSync(abs);
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
@@ -716,13 +745,13 @@ registerAppTool(
   },
   async ({ pdf_path, chunk_index = 0, chunk_size = 450_000 }) => {
     const abs = path.resolve(pdf_path);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    const stat = statSafe(abs);
+    if (!stat || !stat.isFile()) {
       return {
         isError: true,
         content: [{ type: "text", text: `PDF not found: ${abs}` }],
       };
     }
-    const stat = fs.statSync(abs);
     const totalBytes = stat.size;
     const totalChunks = Math.max(1, Math.ceil(totalBytes / chunk_size));
     const safeIndex = Math.min(chunk_index, totalChunks - 1);
@@ -806,11 +835,12 @@ registerAppTool(
   async ({ root_file, active_file }) => {
     const absRoot = path.resolve(root_file);
     const absActive = path.resolve(active_file);
+    const rootDir = path.dirname(absRoot);
     const stem = path.basename(absRoot, path.extname(absRoot));
-    const pdfPath = path.join(path.dirname(absRoot), `${stem}.pdf`);
-    const synctexPath = path.join(path.dirname(absRoot), `${stem}.synctex.gz`);
-    const activeStat = fs.existsSync(absActive) ? fs.statSync(absActive) : null;
-    const pdfStat = fs.existsSync(pdfPath) ? fs.statSync(pdfPath) : null;
+    const pdfPath = path.join(rootDir, `${stem}.pdf`);
+    const synctexPath = path.join(rootDir, `${stem}.synctex.gz`);
+    const activeStat = statSafe(absActive);
+    const pdfStat = statSafe(pdfPath);
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
@@ -818,7 +848,7 @@ registerAppTool(
         pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
         pdfExists: pdfStat !== null,
         pdfSize: pdfStat ? pdfStat.size : null,
-        synctexExists: fs.existsSync(synctexPath),
+        synctexExists: statSafe(synctexPath) !== null,
       },
     };
   }

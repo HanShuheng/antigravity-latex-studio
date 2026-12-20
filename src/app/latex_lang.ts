@@ -9,65 +9,69 @@ export const latexStreamLanguage = StreamLanguage.define<LatexState>({
   name: "latex",
   startState: () => ({ inMath: false }),
   token(stream, state) {
+    const ch = stream.peek();
+    if (!ch) {
+      stream.next();
+      return null;
+    }
+
     // Comments
-    if (stream.match(/%.*$/)) {
+    if (ch === "%") {
+      stream.skipToEnd();
       return "comment";
     }
 
-    // Escaped special chars like \%, \$, \\
-    if (stream.match(/^\\[\\$%&#_{}~^ ]/)) {
-      return "escape";
+    // Escaped chars, environments, structural commands, and macros
+    if (ch === "\\") {
+      if (stream.match(/^\\[\\$%&#_{}~^ ]/)) {
+        return "escape";
+      }
+      if (stream.match(/^\\(begin|end)\b/)) {
+        return "keyword";
+      }
+      if (
+        stream.match(
+          /^\\(documentclass|usepackage|subfile|input|include|section|subsection|subsubsection|paragraph|chapter|title|author|maketitle|bibliography|addbibresource|label|ref|eqref|cref|cite|citep|citet)\b\*?/
+        )
+      ) {
+        return "keyword";
+      }
+      if (stream.match(/^\\[a-zA-Z@]+\*?/)) {
+        return state.inMath ? "atom" : "tagName";
+      }
+      stream.next();
+      return state.inMath ? "string" : null;
     }
 
-    // Display math $$
-    if (stream.match("$$")) {
-      state.inMath = state.inMath === "$$" ? false : "$$";
-      return "string";
-    }
-
-    // Inline math $
-    if (stream.match("$")) {
+    // Display math $$ or inline math $
+    if (ch === "$") {
+      if (stream.match("$$")) {
+        state.inMath = state.inMath === "$$" ? false : "$$";
+        return "string";
+      }
+      stream.next();
       state.inMath = state.inMath === "$" ? false : "$";
       return "string";
     }
 
-    // \begin{...} / \end{...}
-    if (stream.match(/^\\(begin|end)\b/)) {
-      return "keyword";
-    }
-
-    // Sectioning & structural commands
-    if (
-      stream.match(
-        /^\\(documentclass|usepackage|subfile|input|include|section|subsection|subsubsection|paragraph|chapter|title|author|maketitle|bibliography|addbibresource|label|ref|eqref|cref|cite|citep|citet)\b\*?/
-      )
-    ) {
-      return "keyword";
-    }
-
-    // Any other LaTeX macro/command
-    if (stream.match(/^\\[a-zA-Z@]+\*?/)) {
-      return state.inMath ? "atom" : "tagName";
-    }
-
     // Brackets & braces
-    if (stream.match(/^[{}[\]()]/)) {
+    if (ch === "{" || ch === "}" || ch === "[" || ch === "]" || ch === "(" || ch === ")") {
+      stream.next();
       return "bracket";
     }
 
     // Numbers
-    if (stream.match(/^\d+(\.\d+)?/)) {
+    if (ch >= "0" && ch <= "9" && stream.match(/^\d+(\.\d+)?/)) {
       return "number";
     }
 
-    // Math content
-    if (state.inMath) {
-      stream.next();
-      return "string";
+    // Batch consume contiguous plain/math characters in one step
+    if (stream.match(/^[^\\$%{}[\]()0-9]+/)) {
+      return state.inMath ? "string" : null;
     }
 
     stream.next();
-    return null;
+    return state.inMath ? "string" : null;
   },
 });
 

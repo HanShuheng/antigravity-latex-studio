@@ -152,6 +152,17 @@ try {
     "app_get_tree(include_all: true) should include dotfiles like .gitignore"
   );
 
+  // 8. Verify app_poll_state returns clean stat metadata without error
+  const poll = await rpc("tools/call", {
+    name: "app_poll_state",
+    arguments: {
+      root_file: path.join(repoRoot, "package.json"),
+      active_file: path.join(repoRoot, "package.json"),
+    },
+  });
+  assert.ok(typeof poll.structuredContent?.activeFileMtimeMs === "number", "app_poll_state should return activeFileMtimeMs");
+  assert.equal(poll.structuredContent?.pdfExists, false);
+
   console.log("Smoke test passed:", {
     htmlBytes: htmlItem.text.length,
     toolCount: toolsList.tools.length,
