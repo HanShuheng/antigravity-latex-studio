@@ -17,6 +17,17 @@ import { latexHighlightStyle, latexStreamLanguage } from "./latex_lang";
 // Run PDF.js worker in-thread so it works under strict single-file MCP App CSP (no blob:/external worker)
 (globalThis as unknown as { pdfjsWorker: unknown }).pdfjsWorker = pdfjsWorker;
 
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl+";
+
+function isPrimaryMod(e: { metaKey: boolean; ctrlKey: boolean }): boolean {
+  return IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
+function isPrimaryModKey(key: string): boolean {
+  return IS_MAC ? key === "Meta" : key === "Control";
+}
+
 interface ProjectFileItem {
   path: string;
   relPath: string;
@@ -129,6 +140,8 @@ const syncLineField = StateField.define<DecorationSet>({
 // DOM references
 const el = {
   btnToggleTree: document.getElementById("btn-toggle-tree") as HTMLButtonElement,
+  treeIconOpen: document.getElementById("tree-icon-open") as unknown as SVGSVGElement,
+  treeIconClosed: document.getElementById("tree-icon-closed") as unknown as SVGSVGElement,
   fileSelect: document.getElementById("file-select") as HTMLSelectElement,
   btnOpenPath: document.getElementById("btn-open-path") as HTMLButtonElement,
   engineSelect: document.getElementById("engine-select") as HTMLSelectElement,
@@ -243,10 +256,13 @@ const state = {
   // PDF viewer state
   pdfDoc: null as pdfjsLib.PDFDocumentProxy | null,
   pdfBytes: null as Uint8Array | null,
+  pdfBasePageWidth: 612,
+  pdfBasePageHeight: 792,
   pdfRenderGen: 0,
   zoomMode: "fit" as "fit" | "manual",
   manualScale: 1.15,
   currentScale: 1.0,
+  renderedScale: 1.0,
   totalPages: 0,
   currentPage: 1,
   renderedPages: new Set<number>(),
@@ -256,9 +272,11 @@ const state = {
   canSendMessage: true,
   canUpdateContext: true,
 
-  // Timers
+  // Timers & wheel accumulators
   autoCompileTimer: null as number | null,
   pdfWheelTimer: null as number | null,
+  texWheelAccum: 0,
+  texWheelResetTimer: null as number | null,
   syncClearTimer: null as number | null,
   toastTimer: null as number | null,
   suppressEditorChange: false,
@@ -360,7 +378,7 @@ function initEditor(initialText = "") {
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.domEventHandlers({
           mousedown(event, view) {
-            if (event.button === 0 && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+            if (event.button === 0 && isPrimaryMod(event) && !event.altKey && !event.shiftKey) {
               const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
               if (pos !== null) {
                 event.preventDefault();
@@ -498,6 +516,13 @@ function isBinaryAsset(node: WorkspaceTreeNode): boolean {
   return Boolean(node.ext && BINARY_ASSET_EXTS.has(node.ext));
 }
 
+function normalizeWheelDeltaY(e: WheelEvent): number {
+  let dy = e.deltaY;
+  if (e.deltaMode === 1) dy *= 16;
+  else if (e.deltaMode === 2) dy *= 240;
+  return Math.max(-80, Math.min(80, dy));
+}
+
 function setEditorFontSize(size: number, showFeedback = true) {
   const clamped = Math.max(9, Math.min(24, Math.round(size * 2) / 2));
   state.editorFontSize = clamped;
@@ -508,34 +533,114 @@ function setEditorFontSize(size: number, showFeedback = true) {
   }
 }
 
-function zoomPdfByFactor(factor: number, immediate = true) {
-  if (!state.pdfBytes) return;
-  state.zoomMode = "manual";
-  state.manualScale = Math.max(0.45, Math.min(3.2, Number((state.currentScale * factor).toFixed(2))));
-  state.currentScale = state.manualScale;
-  updateZoomLabel();
+function applyPdfVisualScale(nextScale: number, anchorX?: number, anchorY?: number) {
+  if (!state.pdfDoc || el.pdfPages.children.length === 0) return;
+
+  const aX = anchorX ?? el.pdfScroll.clientWidth / 2;
+  const aY = anchorY ?? el.pdfScroll.clientHeight / 2;
+  const prevScrollH = Math.max(1, el.pdfScroll.scrollHeight);
+  const prevScrollW = Math.max(1, el.pdfScroll.scrollWidth);
+  const relY = (el.pdfScroll.scrollTop + aY) / prevScrollH;
+  const relX = (el.pdfScroll.scrollLeft + aX) / prevScrollW;
+
+  for (const wrapper of Array.from(el.pdfPages.children) as HTMLDivElement[]) {
+    const bw = Number(wrapper.dataset.baseWidth || state.pdfBasePageWidth);
+    const bh = Number(wrapper.dataset.baseHeight || state.pdfBasePageHeight);
+    const newW = Math.round(bw * nextScale);
+    const newH = Math.round(bh * nextScale);
+
+    wrapper.style.width = `${newW}px`;
+    wrapper.style.height = `${newH}px`;
+    wrapper.style.setProperty("--scale-factor", String(nextScale));
+    wrapper.dataset.scale = String(nextScale);
+
+    const canvas = wrapper.querySelector("canvas") as HTMLCanvasElement | null;
+    if (canvas && canvas.width > 0) {
+      canvas.style.width = `${newW}px`;
+      canvas.style.height = `${newH}px`;
+    }
+
+    const tl = wrapper.querySelector(".textLayer") as HTMLElement | null;
+    const rScale = Number(wrapper.dataset.renderedScale || state.renderedScale || nextScale);
+    if (tl && rScale > 0) {
+      tl.style.transform = Math.abs(nextScale - rScale) > 0.001 ? `scale(${nextScale / rScale})` : "";
+    }
+  }
+
+  el.pdfScroll.scrollTop = Math.max(0, relY * el.pdfScroll.scrollHeight - aY);
+  el.pdfScroll.scrollLeft = Math.max(0, relX * el.pdfScroll.scrollWidth - aX);
+  updateCurrentPageIndicator();
+}
+
+function commitPdfZoomRender() {
+  if (!state.pdfDoc) {
+    if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+    return;
+  }
+  const gen = ++state.pdfRenderGen;
+  const scale = state.currentScale;
+  state.renderedScale = scale;
+  state.renderedPages.clear();
+  attachPageObserver(state.pdfDoc, scale, gen);
+}
+
+function scheduleCommitPdfZoom(immediate: boolean) {
   if (state.pdfWheelTimer) {
     window.clearTimeout(state.pdfWheelTimer);
     state.pdfWheelTimer = null;
   }
   if (immediate) {
-    void renderPdfBytes(state.pdfBytes, true);
+    commitPdfZoomRender();
   } else {
     state.pdfWheelTimer = window.setTimeout(() => {
       state.pdfWheelTimer = null;
-      if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
-    }, 85);
+      commitPdfZoomRender();
+    }, 160);
+  }
+}
+
+function zoomPdfByFactor(factor: number, immediate = true, anchorX?: number, anchorY?: number) {
+  if (!state.pdfDoc && !state.pdfBytes) return;
+  const nextScale = Math.max(0.45, Math.min(3.2, Number((state.currentScale * factor).toFixed(4))));
+  if (Math.abs(nextScale - state.currentScale) < 0.0005) return;
+
+  state.zoomMode = "manual";
+  state.manualScale = nextScale;
+  state.currentScale = nextScale;
+  updateZoomLabel();
+
+  if (state.pdfDoc) {
+    applyPdfVisualScale(nextScale, anchorX, anchorY);
+    scheduleCommitPdfZoom(immediate);
+  } else if (state.pdfBytes) {
+    scheduleCommitPdfZoom(immediate);
   }
 }
 
 function resetPdfZoom() {
   state.zoomMode = "fit";
-  if (state.pdfWheelTimer) {
-    window.clearTimeout(state.pdfWheelTimer);
-    state.pdfWheelTimer = null;
+  if (!state.pdfDoc && !state.pdfBytes) return;
+  const fitScale = computeTargetScale(state.pdfBasePageWidth);
+  state.currentScale = fitScale;
+  updateZoomLabel();
+  if (state.pdfDoc) {
+    applyPdfVisualScale(fitScale);
   }
-  if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+  scheduleCommitPdfZoom(true);
   showToast("PDF: 自适应宽度", 1100);
+}
+
+function fitPdfInPlace(immediate = false) {
+  if (state.zoomMode !== "fit") return;
+  if (!state.pdfDoc) {
+    if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+    return;
+  }
+  const fitScale = computeTargetScale(state.pdfBasePageWidth);
+  state.currentScale = fitScale;
+  updateZoomLabel();
+  applyPdfVisualScale(fitScale);
+  scheduleCommitPdfZoom(immediate);
 }
 
 async function saveActiveFile(): Promise<boolean> {
@@ -735,6 +840,33 @@ async function loadPdfFromServer(pdfPath: string, preserveScroll: boolean) {
   }
 }
 
+function attachPageObserver(doc: pdfjsLib.PDFDocumentProxy, scale: number, gen: number) {
+  if (state.pageObserver) {
+    state.pageObserver.disconnect();
+    state.pageObserver = null;
+  }
+  state.pageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          const wrapper = entry.target as HTMLDivElement;
+          const pageNum = Number(wrapper.dataset.page);
+          if (!state.renderedPages.has(pageNum)) {
+            void renderSinglePage(doc, pageNum, wrapper, scale, gen);
+          }
+        }
+      }
+    },
+    {
+      root: el.pdfScroll,
+      rootMargin: "700px 0px",
+    }
+  );
+  for (const child of Array.from(el.pdfPages.children)) {
+    state.pageObserver.observe(child);
+  }
+}
+
 async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   const gen = ++state.pdfRenderGen;
   const prevScrollTop = preserveScroll ? el.pdfScroll.scrollTop : 0;
@@ -769,8 +901,12 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   const firstPage = await doc.getPage(1);
   if (gen !== state.pdfRenderGen) return;
   const baseVp = firstPage.getViewport({ scale: 1 });
+  state.pdfBasePageWidth = baseVp.width;
+  state.pdfBasePageHeight = baseVp.height;
+
   const scale = computeTargetScale(baseVp.width);
   state.currentScale = scale;
+  state.renderedScale = scale;
   updateZoomLabel();
 
   el.pdfEmpty.classList.add("hidden");
@@ -785,6 +921,9 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
     wrapper.className = "pdf-page-wrapper";
     wrapper.dataset.page = String(p);
     wrapper.dataset.scale = String(scale);
+    wrapper.dataset.renderedScale = String(scale);
+    wrapper.dataset.baseWidth = String(baseVp.width);
+    wrapper.dataset.baseHeight = String(baseVp.height);
     wrapper.style.width = `${defaultW}px`;
     wrapper.style.height = `${defaultH}px`;
     wrapper.style.setProperty("--scale-factor", String(scale));
@@ -813,28 +952,7 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   }
 
   // Lazy-render visible & nearby pages using IntersectionObserver for instant startup
-  state.pageObserver = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          const wrapper = entry.target as HTMLDivElement;
-          const pageNum = Number(wrapper.dataset.page);
-          if (!state.renderedPages.has(pageNum)) {
-            void renderSinglePage(doc, pageNum, wrapper, scale, gen);
-          }
-        }
-      }
-    },
-    {
-      root: el.pdfScroll,
-      rootMargin: "700px 0px",
-    }
-  );
-
-  for (const child of Array.from(el.pdfPages.children)) {
-    state.pageObserver.observe(child);
-  }
-
+  attachPageObserver(doc, scale, gen);
   updateCurrentPageIndicator();
 }
 
@@ -852,6 +970,10 @@ async function renderSinglePage(
     const page = await doc.getPage(pageNum);
     if (gen !== state.pdfRenderGen) return;
 
+    const baseVp = page.getViewport({ scale: 1 });
+    wrapper.dataset.baseWidth = String(baseVp.width);
+    wrapper.dataset.baseHeight = String(baseVp.height);
+
     const viewport = page.getViewport({ scale });
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
 
@@ -860,13 +982,14 @@ async function renderSinglePage(
     wrapper.style.setProperty("--scale-factor", String(scale));
     wrapper.dataset.scale = String(scale);
 
-    const canvas = wrapper.querySelector("canvas") as HTMLCanvasElement;
-    canvas.width = Math.floor(viewport.width * dpr);
-    canvas.height = Math.floor(viewport.height * dpr);
-    canvas.style.width = `${viewport.width}px`;
-    canvas.style.height = `${viewport.height}px`;
+    // Render to an offscreen canvas so existing page bitmap stays visible with zero flicker!
+    const newCanvas = document.createElement("canvas");
+    newCanvas.width = Math.floor(viewport.width * dpr);
+    newCanvas.height = Math.floor(viewport.height * dpr);
+    newCanvas.style.width = `${viewport.width}px`;
+    newCanvas.style.height = `${viewport.height}px`;
 
-    const ctx = canvas.getContext("2d");
+    const ctx = newCanvas.getContext("2d");
     if (!ctx) return;
 
     await page.render({
@@ -877,8 +1000,17 @@ async function renderSinglePage(
 
     if (gen !== state.pdfRenderGen) return;
 
+    const oldCanvas = wrapper.querySelector("canvas");
+    if (oldCanvas) {
+      oldCanvas.replaceWith(newCanvas);
+    } else {
+      wrapper.prepend(newCanvas);
+    }
+    wrapper.dataset.renderedScale = String(scale);
+
     // Render selectable TextLayer accurately over the canvas
     const textLayerDiv = wrapper.querySelector(".textLayer") as HTMLDivElement;
+    textLayerDiv.style.transform = "";
     textLayerDiv.innerHTML = "";
     const textContent = await page.getTextContent();
     if (gen !== state.pdfRenderGen) return;
@@ -1399,13 +1531,19 @@ function setTreeVisible(visible: boolean) {
   el.treePane.classList.toggle("hidden", !visible);
   el.resizerTree.classList.toggle("hidden", !visible);
   el.treeCollapsedRail.classList.toggle("hidden", visible || !state.workspaceTree);
-  el.btnToggleTree.style.borderColor = visible ? "var(--accent)" : "";
+  el.treeIconOpen.classList.toggle("hidden", !visible);
+  el.treeIconClosed.classList.toggle("hidden", visible);
+  el.btnToggleTree.classList.toggle("is-open", visible);
+  el.btnToggleTree.setAttribute("aria-pressed", String(visible));
+  el.btnToggleTree.title = visible
+    ? `收起工作区侧边栏 (${MOD_LABEL}B / ${MOD_LABEL}1)`
+    : `展开工作区侧边栏 (${MOD_LABEL}B / ${MOD_LABEL}1)`;
   if (visible) {
     el.treePane.style.width = `${state.treeWidthPx}px`;
   }
-  if (state.zoomMode === "fit" && state.pdfBytes) {
+  if (state.zoomMode === "fit" && (state.pdfDoc || state.pdfBytes)) {
     window.setTimeout(() => {
-      if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+      fitPdfInPlace(true);
     }, 30);
   }
 }
@@ -1739,11 +1877,23 @@ function wireEvents() {
   el.editorHost.addEventListener(
     "wheel",
     (e) => {
-      if (e.metaKey || e.ctrlKey) {
+      if (isPrimaryMod(e)) {
         e.preventDefault();
         state.lastActivePane = "tex";
-        const delta = e.deltaY < 0 ? 1 : -1;
-        setEditorFontSize(state.editorFontSize + delta, false);
+        const dy = normalizeWheelDeltaY(e);
+        if (dy === 0) return;
+        state.texWheelAccum += dy;
+        if (state.texWheelResetTimer) window.clearTimeout(state.texWheelResetTimer);
+        state.texWheelResetTimer = window.setTimeout(() => {
+          state.texWheelAccum = 0;
+          state.texWheelResetTimer = null;
+        }, 250);
+        const THRESHOLD = 55;
+        while (Math.abs(state.texWheelAccum) >= THRESHOLD) {
+          const step = state.texWheelAccum < 0 ? 0.5 : -0.5;
+          setEditorFontSize(state.editorFontSize + step, false);
+          state.texWheelAccum += state.texWheelAccum > 0 ? -THRESHOLD : THRESHOLD;
+        }
       }
     },
     { passive: false }
@@ -1752,11 +1902,17 @@ function wireEvents() {
   el.pdfScroll.addEventListener(
     "wheel",
     (e) => {
-      if (e.metaKey || e.ctrlKey) {
+      if (isPrimaryMod(e)) {
         e.preventDefault();
         state.lastActivePane = "pdf";
-        const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-        zoomPdfByFactor(factor, false);
+        const dy = normalizeWheelDeltaY(e);
+        if (dy === 0) return;
+        const sensitivity = 0.0014;
+        const factor = Math.exp(-dy * sensitivity);
+        const rect = el.pdfScroll.getBoundingClientRect();
+        const anchorX = e.clientX - rect.left;
+        const anchorY = e.clientY - rect.top;
+        zoomPdfByFactor(factor, false, anchorX, anchorY);
       }
     },
     { passive: false }
@@ -1836,9 +1992,7 @@ function wireEvents() {
     el.resizerTree.classList.remove("dragging");
     el.resizerEditor.classList.remove("dragging");
     document.body.classList.remove("is-resizing");
-    if (state.zoomMode === "fit" && state.pdfBytes) {
-      void renderPdfBytes(state.pdfBytes, true);
-    }
+    fitPdfInPlace(true);
   };
 
   el.resizerTree.addEventListener("mousedown", (e) => {
@@ -1850,9 +2004,7 @@ function wireEvents() {
   el.resizerTree.addEventListener("dblclick", () => {
     state.treeWidthPx = 224;
     el.treePane.style.width = "224px";
-    if (state.zoomMode === "fit" && state.pdfBytes) {
-      void renderPdfBytes(state.pdfBytes, true);
-    }
+    fitPdfInPlace(true);
   });
 
   el.resizerEditor.addEventListener("mousedown", (e) => {
@@ -1864,9 +2016,7 @@ function wireEvents() {
   el.resizerEditor.addEventListener("dblclick", () => {
     state.texSplitPct = 48;
     el.texPane.style.flex = "0 0 48%";
-    if (state.zoomMode === "fit" && state.pdfBytes) {
-      void renderPdfBytes(state.pdfBytes, true);
-    }
+    fitPdfInPlace(true);
   });
 
   window.addEventListener("mousemove", (e) => {
@@ -1929,9 +2079,9 @@ function wireEvents() {
     return { page, pdfX, pdfY };
   };
 
-  // Right PDF Cmd/Ctrl + Left-Click (or Cmd/Ctrl + Shift + Left-Click) -> SyncTeX reverse jump to left .tex
+  // Right PDF Cmd/Ctrl + Left-Click (or Shift + Left-Click) -> SyncTeX reverse jump to left .tex
   el.pdfScroll.addEventListener("mousedown", (e) => {
-    if (e.button === 0 && (e.metaKey || e.ctrlKey) && !e.altKey) {
+    if (e.button === 0 && isPrimaryMod(e) && !e.altKey) {
       const hit = getPdfHitFromMouseEvent(e);
       if (!hit) return;
       e.preventDefault();
@@ -1951,7 +2101,7 @@ function wireEvents() {
 
   // Right PDF text selection -> Floating Quote/Comment Popover + SyncTeX resolution
   el.pdfScroll.addEventListener("mouseup", (e) => {
-    if (e.metaKey || e.ctrlKey) return;
+    if (isPrimaryMod(e)) return;
     window.setTimeout(async () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
@@ -2054,7 +2204,7 @@ function wireEvents() {
     void sendCommentNow(el.popoverTextarea.value);
   });
   el.popoverTextarea.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    if (isPrimaryMod(e) && e.key === "Enter") {
       e.preventDefault();
       void sendCommentNow(el.popoverTextarea.value);
     } else if (e.key === "Escape") {
@@ -2096,7 +2246,7 @@ function wireEvents() {
 
   // Modifier-key cursor feedback, zoom/sidebar shortcuts & Escape
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Meta" || e.key === "Control") {
+    if (isPrimaryModKey(e.key)) {
       document.body.classList.add("mod-key-held");
       return;
     }
@@ -2106,7 +2256,7 @@ function wireEvents() {
       el.treeViewMenu.classList.add("hidden");
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+    if (isPrimaryMod(e) && !e.altKey) {
       if (e.key === "=" || e.key === "+") {
         e.preventDefault();
         if (state.lastActivePane === "tex") {
@@ -2135,7 +2285,7 @@ function wireEvents() {
     }
   });
   window.addEventListener("keyup", (e) => {
-    if (!e.metaKey && !e.ctrlKey) {
+    if (!isPrimaryMod(e)) {
       document.body.classList.remove("mod-key-held");
     }
   });
@@ -2149,13 +2299,9 @@ function wireEvents() {
   });
 
   // Re-fit PDF on pane resize
-  let resizeTimer: number | null = null;
   new ResizeObserver(() => {
-    if (state.zoomMode !== "fit" || !state.pdfBytes) return;
-    if (resizeTimer) window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(() => {
-      if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
-    }, 220);
+    if (state.zoomMode !== "fit" || (!state.pdfDoc && !state.pdfBytes)) return;
+    fitPdfInPlace(false);
   }).observe(el.pdfScroll);
 }
 
@@ -2205,7 +2351,22 @@ function startPolling() {
 
 // ================= BOOTSTRAP =================
 
+function applyPlatformShortcutHints() {
+  if (IS_MAC) return;
+  for (const node of Array.from(document.querySelectorAll("[title]")) as HTMLElement[]) {
+    if (node.title.includes("⌘")) {
+      node.title = node.title.replace(/⌘⌥/g, "Ctrl+Alt+").replace(/⌘/g, "Ctrl+");
+    }
+  }
+  for (const node of Array.from(document.querySelectorAll(".hint-text")) as HTMLElement[]) {
+    if (node.textContent && node.textContent.includes("⌘")) {
+      node.textContent = node.textContent.replace(/⌘/g, "Ctrl+");
+    }
+  }
+}
+
 async function bootstrap() {
+  applyPlatformShortcutHints();
   initEditor("");
   wireEvents();
 

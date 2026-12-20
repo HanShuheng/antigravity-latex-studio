@@ -11,8 +11,15 @@
       <!-- Top Toolbar -->
       <header class="toolbar">
         <div class="toolbar-left">
-          <button id="btn-toggle-tree" class="ghost-btn" title="展开/收起工作区侧边栏 (⌘B / ⌘1)">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.4H12.5A1.5 1.5 0 0 1 14 5.9v5.6A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
+          <button id="btn-toggle-tree" class="ghost-btn sidebar-toggle-btn" aria-pressed="false" title="展开工作区侧边栏 (⌘B / ⌘1)">
+            <svg id="tree-icon-open" class="sidebar-state-icon hidden" viewBox="0 0 18 18" width="15" height="15" fill="none">
+              <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M4.4 3h2.6v12H4.4A2.4 2.4 0 0 1 2 12.6V5.4A2.4 2.4 0 0 1 4.4 3z" fill="currentColor"/>
+            </svg>
+            <svg id="tree-icon-closed" class="sidebar-state-icon" viewBox="0 0 18 18" width="15" height="15" fill="none">
+              <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.6"/>
+              <line x1="6.8" y1="3.4" x2="6.8" y2="14.6" stroke="currentColor" stroke-width="1.6"/>
+            </svg>
             <span>工作区</span>
           </button>
           <select id="file-select" class="select-control file-select" title="切换项目 .tex 文件"></select>
@@ -135,7 +142,10 @@
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 3.2v2.9h-2.9"/></svg>
               </button>
               <button id="btn-tree-close" class="icon-btn" title="收起侧边栏 (⌘B / ⌘1)">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M6 2.5v11"/><path d="M10.5 6.2L8.5 8l2 1.8"/></svg>
+                <svg viewBox="0 0 18 18" width="14" height="14" fill="none">
+                  <rect x="2" y="3" width="14" height="12" rx="2.4" stroke="currentColor" stroke-width="1.5"/>
+                  <path d="M4.4 3h2.6v12H4.4A2.4 2.4 0 0 1 2 12.6V5.4A2.4 2.4 0 0 1 4.4 3z" fill="currentColor"/>
+                </svg>
               </button>
             </div>
           </div>

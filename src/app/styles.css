@@ -173,6 +173,20 @@ body {
   background: var(--bg-tertiary);
 }
 
+.sidebar-toggle-btn {
+  color: var(--text-secondary);
+}
+
+.sidebar-toggle-btn.is-open {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  border-color: var(--border-primary);
+}
+
+.sidebar-state-icon {
+  flex-shrink: 0;
+}
+
 .icon-btn {
   width: 26px;
   padding: 0;
