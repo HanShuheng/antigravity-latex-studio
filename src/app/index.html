@@ -11,8 +11,9 @@
       <!-- Top Toolbar -->
       <header class="toolbar">
         <div class="toolbar-left">
+          <button id="btn-toggle-tree" class="ghost-btn" title="展开/收起工作区文件树">📁 目录</button>
           <select id="file-select" class="select-control file-select" title="切换项目 .tex 文件"></select>
-          <button id="btn-open-path" class="icon-btn" title="切换或打开指定 .tex 文件路径">📂</button>
+          <button id="btn-open-path" class="icon-btn" title="打开项目文件夹或指定 .tex 文件路径">📂</button>
           <select id="engine-select" class="select-control engine-select" title="选择编译引擎">
             <option value="auto">Auto</option>
             <option value="xelatex">XeLaTeX</option>
@@ -50,7 +51,7 @@
           id="path-input"
           type="text"
           class="path-input"
-          placeholder="输入 .tex 文件绝对路径，或从下方检测到的项目选择..."
+          placeholder="输入项目文件夹路径或 .tex 文件绝对路径..."
         />
         <button id="btn-path-go" class="primary-btn small">打开</button>
         <button id="btn-path-close" class="icon-btn">✕</button>
@@ -73,6 +74,20 @@
 
       <!-- Main Split Workspace -->
       <main id="workspace" class="workspace">
+        <!-- Collapsible Workspace File Tree -->
+        <aside id="tree-pane" class="tree-pane hidden">
+          <div class="pane-header">
+            <div class="pane-title">
+              <span id="workspace-name" class="mono-label">工作区</span>
+            </div>
+            <div class="pane-actions">
+              <button id="btn-tree-refresh" class="icon-btn" title="刷新目录树">↻</button>
+              <button id="btn-tree-close" class="icon-btn" title="收起目录树">✕</button>
+            </div>
+          </div>
+          <div id="tree-content" class="tree-content"></div>
+        </aside>
+
         <!-- Left Pane: TeX Editor -->
         <section id="tex-pane" class="pane tex-pane">
           <div class="pane-header">

@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import {
+  buildWorkspaceTree,
   compileLatex,
   detectPreferredEngine,
   detectTeXEnvironment,
@@ -19,6 +20,7 @@ import {
   resolveTexRoot,
   type CompileResult,
   type TexEngine,
+  type WorkspaceTreeNode,
 } from "./tex_engine.js";
 import { synctexForward, synctexReverse } from "./synctex.js";
 
@@ -52,6 +54,7 @@ interface QuoteRecord {
 }
 
 interface PersistedState {
+  lastWorkspaceDir?: string;
   lastRootFile?: string;
   lastActiveFile?: string;
   recentProjects: string[];
@@ -63,6 +66,7 @@ function loadState(): PersistedState {
     if (fs.existsSync(STATE_PATH)) {
       const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8")) as Partial<PersistedState>;
       return {
+        lastWorkspaceDir: raw.lastWorkspaceDir,
         lastRootFile: raw.lastRootFile,
         lastActiveFile: raw.lastActiveFile,
         recentProjects: Array.isArray(raw.recentProjects) ? raw.recentProjects : [],
@@ -84,14 +88,30 @@ function saveState(state: PersistedState): void {
   }
 }
 
-function recordRecentProject(rootFile: string, activeFile?: string): PersistedState {
+function resolveInputPath(rawPath: string): string {
+  return path.resolve(rawPath.trim().replace(/^~(?=\/|$)/, os.homedir()));
+}
+
+function isInsideDir(childPath: string, parentDir: string): boolean {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function recordRecentProject(
+  rootFile: string | null,
+  activeFile?: string | null,
+  workspaceDir?: string | null
+): PersistedState {
   const state = loadState();
-  state.lastRootFile = rootFile;
+  if (workspaceDir) state.lastWorkspaceDir = path.resolve(workspaceDir);
+  if (rootFile) {
+    state.lastRootFile = rootFile;
+    state.recentProjects = [
+      rootFile,
+      ...state.recentProjects.filter((p) => p !== rootFile && fs.existsSync(p)),
+    ].slice(0, 12);
+  }
   if (activeFile) state.lastActiveFile = activeFile;
-  state.recentProjects = [
-    rootFile,
-    ...state.recentProjects.filter((p) => p !== rootFile && fs.existsSync(p)),
-  ].slice(0, 12);
   saveState(state);
   return state;
 }
@@ -148,6 +168,7 @@ async function getWorkspaceDirs(server: McpServer): Promise<string[]> {
 }
 
 function buildStudioPayload(options: {
+  workspaceDir?: string | null;
   rootFile: string | null;
   activeFile: string | null;
   jumpLine?: number | null;
@@ -155,15 +176,28 @@ function buildStudioPayload(options: {
   compileResult?: CompileResult | null;
 }) {
   const state = loadState();
+  const resolvedWorkspace =
+    options.workspaceDir && fs.existsSync(options.workspaceDir) && fs.statSync(options.workspaceDir).isDirectory()
+      ? path.resolve(options.workspaceDir)
+      : options.rootFile && fs.existsSync(options.rootFile)
+      ? path.dirname(path.resolve(options.rootFile))
+      : null;
+  const workspaceTree: WorkspaceTreeNode | null = resolvedWorkspace
+    ? buildWorkspaceTree(resolvedWorkspace)
+    : null;
+
   if (!options.rootFile || !fs.existsSync(options.rootFile)) {
+    const updatedState = recordRecentProject(null, options.activeFile, resolvedWorkspace);
     return {
+      workspaceDir: resolvedWorkspace,
+      workspaceTree,
       rootFile: null,
-      activeFile: null,
+      activeFile: options.activeFile && fs.existsSync(options.activeFile) ? path.resolve(options.activeFile) : null,
       jumpLine: null,
       engine: "xelatex",
       projectFiles: [],
       discoveredRoots: options.discoveredRoots,
-      recentProjects: state.recentProjects.filter((p) => fs.existsSync(p)),
+      recentProjects: updatedState.recentProjects.filter((p) => fs.existsSync(p)),
       pdfPath: null,
       pdfExists: false,
       pdfMtimeMs: null,
@@ -187,9 +221,11 @@ function buildStudioPayload(options: {
   const pdfExists = fs.existsSync(pdfPath);
   const pdfStat = pdfExists ? fs.statSync(pdfPath) : null;
 
-  const updatedState = recordRecentProject(rootFile, activeFile);
+  const updatedState = recordRecentProject(rootFile, activeFile, resolvedWorkspace);
 
   return {
+    workspaceDir: resolvedWorkspace,
+    workspaceTree,
     rootFile,
     activeFile,
     jumpLine: options.jumpLine ?? null,
@@ -265,7 +301,11 @@ registerAppTool(
       tex_file: z
         .string()
         .optional()
-        .describe("Absolute path to a .tex file (root or subfile). Auto-discovers from workspace if omitted."),
+        .describe("Absolute path to a .tex file (root or subfile) or a project folder. Auto-discovers from workspace if omitted."),
+      workspace_dir: z
+        .string()
+        .optional()
+        .describe("Optional workspace folder path to show in the collapsible file tree explorer."),
       active_file: z
         .string()
         .optional()
@@ -297,40 +337,110 @@ registerAppTool(
   },
   async (args) => {
     const workspaceDirs = await getWorkspaceDirs(server);
-    const discoveredRoots = discoverRootTexFiles(workspaceDirs);
     const state = loadState();
 
-    let requestedTex: string | null = args.tex_file ? path.resolve(args.tex_file) : null;
-    if (requestedTex && !fs.existsSync(requestedTex)) {
+    let explicitWs: string | null = args.workspace_dir ? resolveInputPath(args.workspace_dir) : null;
+    if (explicitWs && (!fs.existsSync(explicitWs) || !fs.statSync(explicitWs).isDirectory())) {
       return {
         isError: true,
-        content: [{ type: "text", text: `TeX file not found: ${requestedTex}` }],
+        content: [{ type: "text", text: `Workspace directory not found: ${explicitWs}` }],
       };
     }
 
+    let requestedTex: string | null = null;
+    if (args.tex_file) {
+      const candidate = resolveInputPath(args.tex_file);
+      if (!fs.existsSync(candidate)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `TeX file or folder not found: ${candidate}` }],
+        };
+      }
+      if (fs.statSync(candidate).isDirectory()) {
+        if (!explicitWs) explicitWs = candidate;
+      } else {
+        requestedTex = candidate;
+      }
+    }
+
+    let workspaceDir: string | null = explicitWs;
+    if (!workspaceDir) {
+      if (requestedTex) {
+        const matchingWs = workspaceDirs.find((d) => isInsideDir(requestedTex!, d));
+        if (matchingWs) {
+          workspaceDir = matchingWs;
+        } else if (
+          state.lastWorkspaceDir &&
+          fs.existsSync(state.lastWorkspaceDir) &&
+          isInsideDir(requestedTex, state.lastWorkspaceDir)
+        ) {
+          workspaceDir = state.lastWorkspaceDir;
+        } else {
+          workspaceDir = path.dirname(resolveTexRoot(requestedTex));
+        }
+      } else if (workspaceDirs.length > 0) {
+        workspaceDir = workspaceDirs[0];
+      } else if (
+        state.lastWorkspaceDir &&
+        fs.existsSync(state.lastWorkspaceDir) &&
+        fs.statSync(state.lastWorkspaceDir).isDirectory()
+      ) {
+        workspaceDir = state.lastWorkspaceDir;
+      }
+    }
+
+    const searchDirs = workspaceDir
+      ? [workspaceDir, ...workspaceDirs.filter((d) => path.resolve(d) !== path.resolve(workspaceDir!))]
+      : workspaceDirs;
+    const discoveredRoots = discoverRootTexFiles(searchDirs);
+
     let rootFile: string | null = null;
-    let activeFile: string | null = args.active_file ? path.resolve(args.active_file) : null;
+    let activeFile: string | null = args.active_file ? resolveInputPath(args.active_file) : null;
 
     if (requestedTex) {
       rootFile = resolveTexRoot(requestedTex);
       if (!activeFile) activeFile = requestedTex;
     } else {
-      // Entrypoint launch with {}: prefer workspace root match, then last opened project
       const lastRoot = state.lastRootFile && fs.existsSync(state.lastRootFile) ? state.lastRootFile : null;
-      const lastInWorkspace =
-        lastRoot && workspaceDirs.some((d) => lastRoot.startsWith(path.resolve(d) + path.sep));
-      if (lastInWorkspace && lastRoot) {
-        rootFile = lastRoot;
-        activeFile =
-          state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot;
-      } else if (discoveredRoots.length > 0) {
-        rootFile = discoveredRoots[0].path;
-        activeFile = rootFile;
-      } else if (lastRoot) {
-        rootFile = lastRoot;
-        activeFile =
-          state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot;
+      if (workspaceDir) {
+        if (lastRoot && isInsideDir(lastRoot, workspaceDir)) {
+          rootFile = lastRoot;
+          activeFile =
+            activeFile ??
+            (state.lastActiveFile &&
+            fs.existsSync(state.lastActiveFile) &&
+            isInsideDir(state.lastActiveFile, workspaceDir)
+              ? state.lastActiveFile
+              : lastRoot);
+        } else {
+          const inWs = discoveredRoots.find((r) => isInsideDir(r.path, workspaceDir!));
+          if (inWs) {
+            rootFile = inWs.path;
+            activeFile = activeFile ?? rootFile;
+          }
+        }
+      } else {
+        const lastInWorkspace =
+          lastRoot && workspaceDirs.some((d) => isInsideDir(lastRoot, d));
+        if (lastInWorkspace && lastRoot) {
+          rootFile = lastRoot;
+          activeFile =
+            activeFile ??
+            (state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot);
+        } else if (discoveredRoots.length > 0) {
+          rootFile = discoveredRoots[0].path;
+          activeFile = activeFile ?? rootFile;
+        } else if (lastRoot) {
+          rootFile = lastRoot;
+          activeFile =
+            activeFile ??
+            (state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot);
+        }
       }
+    }
+
+    if (!workspaceDir && rootFile) {
+      workspaceDir = path.dirname(rootFile);
     }
 
     let compileResult: CompileResult | null = null;
@@ -348,6 +458,7 @@ registerAppTool(
     }
 
     const payload = buildStudioPayload({
+      workspaceDir,
       rootFile,
       activeFile,
       jumpLine: args.line ?? null,
@@ -358,9 +469,12 @@ registerAppTool(
     const summaryLines: string[] = [];
     if (!payload.rootFile) {
       summaryLines.push(
-        "Opened LaTeX Studio. No .tex file was auto-discovered; enter a .tex path in the top bar or call open_latex_studio with tex_file."
+        payload.workspaceDir
+          ? `Opened LaTeX Studio workspace: ${payload.workspaceDir}. No .tex root file was found inside this folder.`
+          : "Opened LaTeX Studio. No .tex file was auto-discovered; enter a .tex or folder path in the top bar or call open_latex_studio with tex_file."
       );
     } else {
+      summaryLines.push(`Workspace: ${payload.workspaceDir ?? path.dirname(payload.rootFile)}`);
       summaryLines.push(`LaTeX Studio opened: ${payload.rootFile}`);
       summaryLines.push(`Active editor file: ${payload.activeFile}`);
       summaryLines.push(`Project files: ${payload.projectFiles.length}, Engine: ${payload.engine}`);
@@ -714,29 +828,99 @@ registerAppTool(
   server,
   "app_open_project",
   {
-    description: "Switch to another .tex file/project from the UI.",
+    description: "Switch to another .tex file or workspace folder from the UI.",
     inputSchema: {
       tex_file: z.string(),
+      workspace_dir: z.string().optional(),
       compile: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ tex_file, compile }) => {
-    const abs = path.resolve(tex_file.replace(/^~(?=\/|$)/, os.homedir()));
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+  async ({ tex_file, workspace_dir, compile }) => {
+    const abs = resolveInputPath(tex_file);
+    if (!fs.existsSync(abs)) {
       return {
         isError: true,
-        content: [{ type: "text", text: `TeX file not found: ${abs}` }],
+        content: [{ type: "text", text: `File or directory not found: ${abs}` }],
       };
     }
-    const rootFile = resolveTexRoot(abs);
+
+    const state = loadState();
+    const explicitWs = workspace_dir ? resolveInputPath(workspace_dir) : null;
+    const validExplicitWs =
+      explicitWs && fs.existsSync(explicitWs) && fs.statSync(explicitWs).isDirectory() ? explicitWs : null;
+
+    const clientWorkspaceDirs = await getWorkspaceDirs(server);
+
+    if (fs.statSync(abs).isDirectory()) {
+      const workspaceDir = abs;
+      const searchDirs = [
+        workspaceDir,
+        ...clientWorkspaceDirs.filter((d) => path.resolve(d) !== path.resolve(workspaceDir)),
+      ];
+      const discoveredRoots = discoverRootTexFiles(searchDirs);
+      const lastRoot =
+        state.lastRootFile && fs.existsSync(state.lastRootFile) ? state.lastRootFile : null;
+      const rootFile =
+        lastRoot && isInsideDir(lastRoot, workspaceDir)
+          ? lastRoot
+          : discoveredRoots.find((r) => isInsideDir(r.path, workspaceDir))?.path ?? null;
+
+      let compileResult: CompileResult | null = null;
+      if (compile && rootFile) {
+        compileResult = await compileLatex({ texFile: rootFile, engine: "auto" });
+      }
+      const payload = buildStudioPayload({
+        workspaceDir,
+        rootFile,
+        activeFile: rootFile,
+        discoveredRoots,
+        compileResult,
+      });
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (!fs.statSync(abs).isFile()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Unsupported path: ${abs}` }],
+      };
+    }
+
+    const isTex = abs.toLowerCase().endsWith(".tex");
+    let rootFile: string | null = isTex ? resolveTexRoot(abs) : null;
+    if (!rootFile && state.lastRootFile && fs.existsSync(state.lastRootFile)) {
+      if (!validExplicitWs || isInsideDir(state.lastRootFile, validExplicitWs)) {
+        rootFile = state.lastRootFile;
+      }
+    }
+
+    const workspaceDir =
+      validExplicitWs && isInsideDir(abs, validExplicitWs)
+        ? validExplicitWs
+        : rootFile
+        ? path.dirname(rootFile)
+        : path.dirname(abs);
+
+    const searchDirs = [
+      workspaceDir,
+      ...clientWorkspaceDirs.filter((d) => path.resolve(d) !== path.resolve(workspaceDir)),
+    ];
+    const discoveredRoots = discoverRootTexFiles(searchDirs);
+    if (!rootFile) {
+      rootFile = discoveredRoots.find((r) => isInsideDir(r.path, workspaceDir))?.path ?? null;
+    }
+
     let compileResult: CompileResult | null = null;
-    if (compile) {
+    if (compile && rootFile) {
       compileResult = await compileLatex({ texFile: rootFile, engine: "auto" });
     }
-    const workspaceDirs = await getWorkspaceDirs(server);
-    const discoveredRoots = discoverRootTexFiles(workspaceDirs);
+
     const payload = buildStudioPayload({
+      workspaceDir,
       rootFile,
       activeFile: abs,
       discoveredRoots,

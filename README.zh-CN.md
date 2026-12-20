@@ -23,6 +23,7 @@
 
 ## 核心功能
 
+- **工作区文件夹打开与可折叠文件树**：支持直接打开整个论文项目文件夹（通过对话传入文件夹路径或点击工具栏 `📂` 输入路径），在左侧可折叠文件树（`📁 目录`）浏览所有 `.tex`、`.bib`、`.cls`/`.sty`、图表与 `.pdf` 文件，自动过滤 `.aux`/`.log`/`.synctex.gz` 等编译临时文件。
 - **左侧栏 — 多文件 `.tex` 源码编辑器**：基于 CodeMirror 6，支持 LaTeX 语法高亮、行号、搜索、括号匹配与编辑停顿/`Cmd+S` 自动编译；自动递归解析主文件的 `\subfile`、`\input`、`\include` 与 `.bib` 参考文献树。
 - **右侧栏 — 离线 `pdf.js` 实时渲染**：前端单文件离线打包（`dist/index.html`，零外部网络请求），支持 Retina 高清绘制、文字选择层、自适应宽度/手动缩放与重新编译后保持当前阅读滚动位置；编译出错时自动保留上一版正常 PDF，并在顶部诊断抽屉展示报错。
 - **两侧划词「引用」与「评论」直连 Antigravity 对话**：
@@ -115,7 +116,7 @@ flowchart LR
 
 | 工具名 | 可见范围 | 说明 |
 | --- | --- | --- |
-| `open_latex_studio` | 模型 + `aux_pane` | 打开或刷新双栏工作台（`tex_file`、`active_file`、`line`、`compile`、`engine` 均可选） |
+| `open_latex_studio` | 模型 + `aux_pane` | 打开或刷新双栏工作台（`tex_file` 可传 `.tex` 文件或文件夹、`workspace_dir`、`active_file`、`line`、`compile`、`engine` 均可选） |
 | `latex_compile` | 模型 | 编译根文档或子文件，返回结构化报错/警告及可选 `chktex` 检查结果 |
 | `latex_doctor` | 模型 | 检测本机 TeX Live / MacTeX / Tectonic / SyncTeX / ChkTeX / `pdftoppm` 并跑冒烟编译 |
 | `app_*`（共 9 个） | 仅 `["app"]` | 前端专用读写、编译、分块拉取 PDF、SyncTeX 正反查、轮询同步、项目切换与引用持久化 |

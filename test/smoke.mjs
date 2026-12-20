@@ -132,6 +132,14 @@ try {
   assert.ok(Array.isArray(opened.content) && opened.content.length > 0);
   assert.ok(opened.structuredContent && typeof opened.structuredContent === "object");
 
+  // 6. Verify open_latex_studio accepts a directory path and returns workspaceTree
+  const dirOpened = await rpc("tools/call", {
+    name: "open_latex_studio",
+    arguments: { tex_file: repoRoot, compile: false },
+  });
+  assert.equal(dirOpened.structuredContent?.workspaceDir, repoRoot);
+  assert.equal(dirOpened.structuredContent?.workspaceTree?.type, "dir");
+
   console.log("Smoke test passed:", {
     htmlBytes: htmlItem.text.length,
     toolCount: toolsList.tools.length,

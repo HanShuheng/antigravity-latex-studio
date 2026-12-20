@@ -24,6 +24,16 @@ interface ProjectFileItem {
   mtimeMs: number;
 }
 
+interface WorkspaceTreeNode {
+  name: string;
+  path: string;
+  relPath: string;
+  type: "dir" | "file";
+  ext?: string;
+  editable?: boolean;
+  children?: WorkspaceTreeNode[];
+}
+
 interface DiagnosticItem {
   severity: "error" | "warning";
   file: string;
@@ -66,6 +76,8 @@ interface QuoteRecord {
 }
 
 interface StudioPayload {
+  workspaceDir?: string | null;
+  workspaceTree?: WorkspaceTreeNode | null;
   rootFile: string | null;
   activeFile: string | null;
   jumpLine?: number | null;
@@ -116,6 +128,7 @@ const syncLineField = StateField.define<DecorationSet>({
 
 // DOM references
 const el = {
+  btnToggleTree: document.getElementById("btn-toggle-tree") as HTMLButtonElement,
   fileSelect: document.getElementById("file-select") as HTMLSelectElement,
   btnOpenPath: document.getElementById("btn-open-path") as HTMLButtonElement,
   engineSelect: document.getElementById("engine-select") as HTMLSelectElement,
@@ -145,6 +158,11 @@ const el = {
   diagLog: document.getElementById("diag-log") as HTMLPreElement,
 
   workspace: document.getElementById("workspace") as HTMLElement,
+  treePane: document.getElementById("tree-pane") as HTMLElement,
+  workspaceName: document.getElementById("workspace-name") as HTMLSpanElement,
+  btnTreeRefresh: document.getElementById("btn-tree-refresh") as HTMLButtonElement,
+  btnTreeClose: document.getElementById("btn-tree-close") as HTMLButtonElement,
+  treeContent: document.getElementById("tree-content") as HTMLDivElement,
   texPane: document.getElementById("tex-pane") as HTMLElement,
   resizer: document.getElementById("resizer") as HTMLDivElement,
   pdfPane: document.getElementById("pdf-pane") as HTMLElement,
@@ -181,6 +199,11 @@ const el = {
 
 // App state
 const state = {
+  workspaceDir: null as string | null,
+  workspaceTree: null as WorkspaceTreeNode | null,
+  expandedDirs: new Set<string>(),
+  treeVisible: false,
+  treeInitialized: false,
   rootFile: null as string | null,
   activeFile: null as string | null,
   activeFileMtimeMs: null as number | null,
@@ -422,6 +445,8 @@ async function openEditorFile(filePath: string, jumpLine?: number | null, preser
   if (jumpLine && jumpLine > 0) {
     jumpEditorToLine(jumpLine, true);
   }
+  expandAncestors(data.path);
+  renderWorkspaceTree();
 }
 
 async function saveActiveFile(): Promise<boolean> {
@@ -1095,6 +1120,165 @@ async function sendCommentNow(comment: string) {
 
 // ================= UI EVENTS =================
 
+function hasNestedSubdirs(node: WorkspaceTreeNode | null): boolean {
+  return Boolean(node?.children?.some((c) => c.type === "dir"));
+}
+
+function expandAncestors(targetPath: string | null) {
+  if (!targetPath || !state.workspaceTree) return;
+  const rootPath = state.workspaceTree.path;
+  state.expandedDirs.add(rootPath);
+  if (!targetPath.startsWith(rootPath + "/")) return;
+  const rel = targetPath.slice(rootPath.length + 1);
+  const parts = rel.split("/");
+  let cur = rootPath;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = `${cur}/${parts[i]}`;
+    state.expandedDirs.add(cur);
+  }
+}
+
+function setTreeVisible(visible: boolean) {
+  state.treeVisible = visible;
+  el.treePane.classList.toggle("hidden", !visible);
+  el.btnToggleTree.style.borderColor = visible ? "var(--accent)" : "";
+  if (state.zoomMode === "fit" && state.pdfBytes) {
+    window.setTimeout(() => {
+      if (state.pdfBytes) void renderPdfBytes(state.pdfBytes, true);
+    }, 30);
+  }
+}
+
+function fileTreeIcon(node: WorkspaceTreeNode): string {
+  if (node.path === state.rootFile) return "★";
+  switch (node.ext) {
+    case ".tex":
+      return "📄";
+    case ".bib":
+      return "📚";
+    case ".pdf":
+      return "📕";
+    case ".png":
+    case ".jpg":
+    case ".jpeg":
+    case ".svg":
+    case ".eps":
+      return "🖼";
+    default:
+      return "📝";
+  }
+}
+
+function renderWorkspaceTree() {
+  el.treeContent.innerHTML = "";
+  const root = state.workspaceTree;
+  if (!root) {
+    el.workspaceName.textContent = "工作区";
+    el.workspaceName.title = "";
+    return;
+  }
+
+  el.workspaceName.textContent = root.name;
+  el.workspaceName.title = root.path;
+
+  const renderNode = (node: WorkspaceTreeNode, depth: number) => {
+    const row = document.createElement("div");
+    row.className = "tree-row";
+    row.style.paddingLeft = `${8 + depth * 12}px`;
+    row.title = node.relPath;
+
+    if (node.type === "dir") {
+      const expanded = state.expandedDirs.has(node.path);
+      const caret = document.createElement("span");
+      caret.className = "tree-caret";
+      caret.textContent = expanded ? "▾" : "▸";
+
+      const icon = document.createElement("span");
+      icon.className = "tree-icon";
+      icon.textContent = expanded ? "📂" : "📁";
+
+      const name = document.createElement("span");
+      name.className = "tree-name";
+      name.textContent = node.name;
+
+      row.append(caret, icon, name);
+      row.addEventListener("click", () => {
+        if (state.expandedDirs.has(node.path)) {
+          state.expandedDirs.delete(node.path);
+        } else {
+          state.expandedDirs.add(node.path);
+        }
+        renderWorkspaceTree();
+      });
+      el.treeContent.appendChild(row);
+
+      if (expanded && node.children) {
+        for (const child of node.children) {
+          renderNode(child, depth + 1);
+        }
+      }
+      return;
+    }
+
+    const isActive = node.path === state.activeFile || node.path === state.pdfPath;
+    if (isActive) row.classList.add("active");
+    if (!node.editable && node.ext !== ".pdf") row.classList.add("muted");
+
+    const caret = document.createElement("span");
+    caret.className = "tree-caret";
+
+    const icon = document.createElement("span");
+    icon.className = "tree-icon";
+    icon.textContent = fileTreeIcon(node);
+
+    const name = document.createElement("span");
+    name.className = "tree-name";
+    name.textContent = node.name;
+
+    row.append(caret, icon, name);
+
+    if (node.path === state.rootFile) {
+      const badge = document.createElement("span");
+      badge.className = "tree-badge";
+      badge.textContent = "main";
+      row.appendChild(badge);
+    }
+
+    row.addEventListener("click", () => {
+      if (node.ext === ".pdf") {
+        state.pdfPath = node.path;
+        renderWorkspaceTree();
+        void loadPdfFromServer(node.path, false);
+        showToast(`已预览 ${node.name}`, 1600);
+        return;
+      }
+      if (node.editable) {
+        if (node.ext === ".tex" && !state.projectFiles.some((f) => f.path === node.path)) {
+          void switchProject(node.path, state.workspaceDir ?? undefined);
+          return;
+        }
+        void openEditorFile(node.path);
+        return;
+      }
+      showToast(`${node.name} 为图片资源，可直接点击 PDF 预览或外部查看`, 2000);
+    });
+
+    el.treeContent.appendChild(row);
+  };
+
+  if (root.children && root.children.length > 0) {
+    for (const child of root.children) {
+      renderNode(child, 0);
+    }
+  } else {
+    const empty = document.createElement("div");
+    empty.className = "tree-row muted";
+    empty.style.paddingLeft = "10px";
+    empty.textContent = "（目录内暂无 LaTeX 文件）";
+    el.treeContent.appendChild(empty);
+  }
+}
+
 function populateFileSelect() {
   el.fileSelect.innerHTML = "";
   for (const f of state.projectFiles) {
@@ -1137,8 +1321,32 @@ async function applyStudioPayload(payload: StudioPayload) {
   state.recentProjects = payload.recentProjects ?? state.recentProjects;
   renderDiscoveredRoots();
 
+  if (payload.workspaceDir !== undefined) {
+    state.workspaceDir = payload.workspaceDir;
+  }
+  if (payload.workspaceTree !== undefined) {
+    state.workspaceTree = payload.workspaceTree;
+  }
+
+  if (state.workspaceTree) {
+    state.expandedDirs.add(state.workspaceTree.path);
+    expandAncestors(payload.rootFile ?? null);
+    expandAncestors(payload.activeFile ?? null);
+    if (!state.treeInitialized) {
+      state.treeInitialized = true;
+      if (hasNestedSubdirs(state.workspaceTree) || !payload.rootFile) {
+        setTreeVisible(true);
+      }
+    }
+    renderWorkspaceTree();
+  }
+
   if (!payload.rootFile) {
-    el.pathBar.classList.remove("hidden");
+    if (!payload.workspaceDir) {
+      el.pathBar.classList.remove("hidden");
+    } else {
+      showToast("已打开文件夹，请在左侧目录树中选择或新建 .tex 文件", 2600);
+    }
     return;
   }
 
@@ -1155,6 +1363,7 @@ async function applyStudioPayload(payload: StudioPayload) {
   }
 
   populateFileSelect();
+  renderWorkspaceTree();
   if (payload.compileResult) {
     renderDiagnostics(payload.compileResult);
   }
@@ -1176,21 +1385,30 @@ async function applyStudioPayload(payload: StudioPayload) {
   }
 }
 
-async function switchProject(texPath: string) {
-  if (!texPath.trim()) return;
+async function switchProject(texOrDirPath: string, workspaceDir?: string) {
+  if (!texOrDirPath.trim()) return;
   try {
     const payload = await callTool<StudioPayload>("app_open_project", {
-      tex_file: texPath.trim(),
+      tex_file: texOrDirPath.trim(),
+      ...(workspaceDir ? { workspace_dir: workspaceDir } : {}),
     });
     el.pathBar.classList.add("hidden");
     await applyStudioPayload(payload);
-    showToast(`已打开 ${getRelFile(payload.rootFile ?? texPath)}`);
+    showToast(`已打开 ${getRelFile(payload.rootFile ?? payload.workspaceDir ?? texOrDirPath)}`);
   } catch (err) {
     showToast(`打开失败: ${err instanceof Error ? err.message : String(err)}`, 3000);
   }
 }
 
 function wireEvents() {
+  // Workspace tree toggle/refresh
+  el.btnToggleTree.addEventListener("click", () => setTreeVisible(!state.treeVisible));
+  el.btnTreeClose.addEventListener("click", () => setTreeVisible(false));
+  el.btnTreeRefresh.addEventListener("click", () => {
+    const target = state.activeFile || state.workspaceDir;
+    if (target) void switchProject(target, state.workspaceDir ?? undefined);
+  });
+
   // File switch
   el.fileSelect.addEventListener("change", () => {
     if (el.fileSelect.value) {
@@ -1202,7 +1420,7 @@ function wireEvents() {
   el.btnOpenPath.addEventListener("click", () => {
     el.pathBar.classList.toggle("hidden");
     if (!el.pathBar.classList.contains("hidden")) {
-      el.pathInput.value = state.rootFile ?? "";
+      el.pathInput.value = state.workspaceDir ?? state.rootFile ?? "";
       el.pathInput.focus();
     }
   });

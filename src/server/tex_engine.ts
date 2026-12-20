@@ -25,6 +25,16 @@ export interface ProjectFileItem {
   mtimeMs: number;
 }
 
+export interface WorkspaceTreeNode {
+  name: string;
+  path: string;
+  relPath: string;
+  type: "dir" | "file";
+  ext?: string;
+  editable?: boolean;
+  children?: WorkspaceTreeNode[];
+}
+
 export interface ToolCheck {
   path: string | null;
   version: string | null;
@@ -482,6 +492,119 @@ export function discoverRootTexFiles(directories: string[]): Array<{ path: strin
   });
 
   return results;
+}
+
+const TREE_SKIP_DIRS = new Set(["node_modules", "__pycache__", "dist"]);
+const TREE_EDITABLE_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
+const TREE_KEEP_EXTS = new Set([
+  ...TREE_EDITABLE_EXTS,
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".svg",
+  ".eps",
+]);
+const TREE_IGNORE_EXTS = new Set([
+  ".aux",
+  ".log",
+  ".out",
+  ".toc",
+  ".lof",
+  ".lot",
+  ".fls",
+  ".fdb_latexmk",
+  ".xdv",
+  ".bbl",
+  ".blg",
+  ".bcf",
+  ".xml",
+  ".thm",
+  ".nav",
+  ".snm",
+  ".vrb",
+  ".dvi",
+  ".idx",
+  ".ilg",
+  ".ind",
+  ".glo",
+  ".gls",
+  ".glg",
+]);
+
+export function buildWorkspaceTree(workspaceDir: string): WorkspaceTreeNode | null {
+  const absRoot = path.resolve(workspaceDir);
+  if (!fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) {
+    return null;
+  }
+
+  const MAX_DEPTH = 6;
+  const MAX_NODES = 400;
+  let count = 0;
+
+  function walk(dirPath: string, depth: number): WorkspaceTreeNode | null {
+    if (count >= MAX_NODES) return null;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+
+    const dirs: WorkspaceTreeNode[] = [];
+    const files: WorkspaceTreeNode[] = [];
+
+    for (const entry of entries) {
+      if (count >= MAX_NODES) break;
+      const name = entry.name;
+      if (name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        if (TREE_SKIP_DIRS.has(name) || name.startsWith("_minted")) continue;
+        if (depth >= MAX_DEPTH) continue;
+        const child = walk(path.join(dirPath, name), depth + 1);
+        if (child && child.children && child.children.length > 0) {
+          dirs.push(child);
+        }
+      } else if (entry.isFile()) {
+        const lower = name.toLowerCase();
+        if (lower.endsWith(".synctex.gz") || lower.endsWith(".run.xml")) continue;
+        const ext = path.extname(lower);
+        if (TREE_IGNORE_EXTS.has(ext) || !TREE_KEEP_EXTS.has(ext)) continue;
+        const full = path.join(dirPath, name);
+        count++;
+        files.push({
+          name,
+          path: full,
+          relPath: path.relative(absRoot, full) || name,
+          type: "file",
+          ext,
+          editable: TREE_EDITABLE_EXTS.has(ext),
+        });
+      }
+    }
+
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    files.sort((a, b) => {
+      const aMain = /^main.*\.tex$/i.test(a.name) ? 0 : 1;
+      const bMain = /^main.*\.tex$/i.test(b.name) ? 0 : 1;
+      if (aMain !== bMain) return aMain - bMain;
+      return a.name.localeCompare(b.name);
+    });
+
+    const children = [...dirs, ...files];
+    if (depth > 0 && children.length === 0) return null;
+
+    count++;
+    return {
+      name: path.basename(absRoot === dirPath ? absRoot : dirPath) || dirPath,
+      path: dirPath,
+      relPath: path.relative(absRoot, dirPath) || ".",
+      type: "dir",
+      children,
+    };
+  }
+
+  return walk(absRoot, 0);
 }
 
 export function parseLatexOutput(
