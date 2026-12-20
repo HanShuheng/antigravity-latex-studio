@@ -289,6 +289,13 @@ function initEditor(initialText = "") {
         return true;
       },
     },
+    {
+      key: "Mod-Alt-j",
+      run: () => {
+        void runForwardSync();
+        return true;
+      },
+    },
   ]);
 
   editorView = new EditorView({
@@ -308,6 +315,24 @@ function initEditor(initialText = "") {
         syncLineField,
         customKeys,
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+        EditorView.domEventHandlers({
+          mousedown(event, view) {
+            if (event.button === 0 && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+              if (pos !== null) {
+                event.preventDefault();
+                const lineObj = view.state.doc.lineAt(pos);
+                const line = lineObj.number;
+                const column = pos - lineObj.from + 1;
+                view.dispatch({ selection: { anchor: pos } });
+                hidePopover();
+                void runForwardSync(line, column);
+                return true;
+              }
+            }
+            return false;
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !state.suppressEditorChange) {
             setDirty(true);
@@ -771,10 +796,12 @@ function updateCurrentPageIndicator() {
 
 // ================= SYNCTEX BIDIRECTIONAL =================
 
-async function runForwardSync(explicitLine?: number) {
+async function runForwardSync(explicitLine?: number, explicitColumn?: number) {
   if (!state.pdfPath || !state.activeFile || !editorView) return;
-  const line =
-    explicitLine ?? editorView.state.doc.lineAt(editorView.state.selection.main.head).number;
+  const head = editorView.state.selection.main.head;
+  const lineObj = editorView.state.doc.lineAt(head);
+  const line = explicitLine ?? lineObj.number;
+  const column = explicitColumn ?? (explicitLine === undefined ? head - lineObj.from + 1 : 1);
   try {
     const res = await callTool<{
       ok: boolean;
@@ -785,7 +812,7 @@ async function runForwardSync(explicitLine?: number) {
       pdf_path: state.pdfPath,
       tex_file: state.activeFile,
       line,
-      column: 1,
+      column,
     });
 
     if (!res.ok || !res.page || !res.boxes?.length) {
@@ -1298,8 +1325,43 @@ function wireEvents() {
     if (e.shiftKey) window.setTimeout(handleTexSelection, 15);
   });
 
+  const getPdfHitFromMouseEvent = (
+    e: MouseEvent
+  ): { page: number; pdfX: number; pdfY: number } | null => {
+    const target = e.target as HTMLElement | null;
+    const wrapper = target?.closest(".pdf-page-wrapper") as HTMLDivElement | null;
+    if (!wrapper) return null;
+    const page = Number(wrapper.dataset.page) || 1;
+    const scale = Number(wrapper.dataset.scale || state.currentScale);
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pdfX = Math.max(0, (e.clientX - wrapRect.left) / scale);
+    const pdfY = Math.max(0, (e.clientY - wrapRect.top) / scale);
+    return { page, pdfX, pdfY };
+  };
+
+  // Right PDF Cmd/Ctrl + Left-Click (or Cmd/Ctrl + Shift + Left-Click) -> SyncTeX reverse jump to left .tex
+  el.pdfScroll.addEventListener("mousedown", (e) => {
+    if (e.button === 0 && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      const hit = getPdfHitFromMouseEvent(e);
+      if (!hit) return;
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      hidePopover();
+      void (async () => {
+        const mapped = await resolveReverseSync(hit.page, hit.pdfX, hit.pdfY);
+        if (!mapped) {
+          showToast("未检测到 SyncTeX 映射（请先重新编译）");
+          return;
+        }
+        await openEditorFile(mapped.file, mapped.line);
+        showToast(`已跳转到 ${getRelFile(mapped.file)}:L${mapped.line}`, 1600);
+      })();
+    }
+  });
+
   // Right PDF text selection -> Floating Quote/Comment Popover + SyncTeX resolution
-  el.pdfScroll.addEventListener("mouseup", () => {
+  el.pdfScroll.addEventListener("mouseup", (e) => {
+    if (e.metaKey || e.ctrlKey) return;
     window.setTimeout(async () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
@@ -1347,16 +1409,10 @@ function wireEvents() {
 
   // Right PDF double-click -> SyncTeX reverse jump to left .tex + quick quote/comment for figures/equations!
   el.pdfScroll.addEventListener("dblclick", async (e) => {
-    const target = e.target as HTMLElement | null;
-    const wrapper = target?.closest(".pdf-page-wrapper") as HTMLDivElement | null;
-    if (!wrapper) return;
-    const page = Number(wrapper.dataset.page) || 1;
-    const scale = Number(wrapper.dataset.scale || state.currentScale);
-    const wrapRect = wrapper.getBoundingClientRect();
-    const pdfX = Math.max(0, (e.clientX - wrapRect.left) / scale);
-    const pdfY = Math.max(0, (e.clientY - wrapRect.top) / scale);
+    const hit = getPdfHitFromMouseEvent(e);
+    if (!hit) return;
 
-    const mapped = await resolveReverseSync(page, pdfX, pdfY);
+    const mapped = await resolveReverseSync(hit.page, hit.pdfX, hit.pdfY);
     if (!mapped) {
       showToast("未检测到 SyncTeX 映射（请先重新编译）");
       return;
@@ -1373,8 +1429,9 @@ function wireEvents() {
       relFile: getRelFile(mapped.file),
       startLine: mapped.line,
       endLine: mapped.line,
-      page,
-      selectedText: lineText || `[PDF 第 ${page} 页位置 (${Math.round(pdfX)}, ${Math.round(pdfY)})]`,
+      page: hit.page,
+      selectedText:
+        lineText || `[PDF 第 ${hit.page} 页位置 (${Math.round(hit.pdfX)}, ${Math.round(hit.pdfY)})]`,
       anchorX: e.clientX,
       anchorY: e.clientY,
     });
@@ -1440,11 +1497,26 @@ function wireEvents() {
     }
   });
 
-  // Escape closes popover/drawers
+  // Modifier-key cursor feedback & Escape closes popover/drawers
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Meta" || e.key === "Control") {
+      document.body.classList.add("mod-key-held");
+    } else if (e.key === "Escape") {
       hidePopover();
       el.diagDrawer.classList.add("hidden");
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (!e.metaKey && !e.ctrlKey) {
+      document.body.classList.remove("mod-key-held");
+    }
+  });
+  window.addEventListener("blur", () => {
+    document.body.classList.remove("mod-key-held");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      document.body.classList.remove("mod-key-held");
     }
   });
 

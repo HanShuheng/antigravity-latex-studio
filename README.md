@@ -30,8 +30,8 @@
   - **引用 (Quote)** attaches a labeled context pill to Antigravity's chat input via `updateModelContext()`, carrying the exact file path, line range (resolved via SyncTeX when quoting from PDF), page number, and quoted snippet.
   - **评论 (Comment)** lets you queue multiple review notes or send an instruction immediately into the active Antigravity conversation via `sendMessage()`.
 - **Bidirectional SyncTeX**:
-  - **Forward sync**: Press `Cmd/Ctrl+J` or click `⇄ 定位PDF` to highlight the cursor line in the rendered PDF.
-  - **Reverse sync**: Double-click any location on the PDF to jump the left editor to the exact `.tex` file and line.
+  - **Forward sync**: `Cmd/Ctrl + Left-Click` in the `.tex` editor, press `Cmd+Option+J` (`Ctrl+Alt+J`) / `Cmd/Ctrl+J`, or click `⇄ 定位PDF` to highlight the line in the rendered PDF.
+  - **Reverse sync**: `Cmd/Ctrl + Left-Click` (or `Cmd/Ctrl + Shift + Left-Click`, or double-click) anywhere on the PDF to jump the left editor to the exact `.tex` file and line.
 - **Smart Engine Detection & Diagnostics**: Honors `% !TEX root = ...`, `\documentclass[...]{subfiles}`, and `% !TEX program = ...`, automatically choosing `xelatex` when `fontspec`/`xeCJK`/`ctex`/`polyglossia` are present, running `latexmk -norc -synctex=1` with Tectonic fallback, and parsing file/line errors plus optional `chktex` warnings.
 - **Live Sync with Agent Edits**: Polls file and PDF timestamps while open so edits or compilations performed by Antigravity automatically refresh both panes.
 
@@ -83,8 +83,8 @@ npm install && npm run build
 | Action | How to Trigger |
 | --- | --- |
 | Save & recompile | `Cmd/Ctrl + S` or click **编译** |
-| Forward SyncTeX (`.tex` → PDF) | `Cmd/Ctrl + J` or click **⇄ 定位PDF** |
-| Reverse SyncTeX (PDF → `.tex`) | **Double-click** anywhere on a PDF page |
+| Forward SyncTeX (`.tex` → PDF) | `Cmd/Ctrl + Left-Click` in `.tex`, `Cmd+Option+J` / `Cmd/Ctrl + J`, or click **⇄ 定位PDF** |
+| Reverse SyncTeX (PDF → `.tex`) | `Cmd/Ctrl + Left-Click`, `Cmd/Ctrl + Shift + Left-Click`, or **Double-click** on a PDF page |
 | Quote to Antigravity input | Select text in `.tex` or PDF → click **引用** |
 | Comment & send to chat | Select text in `.tex` or PDF → click **评论** → `Cmd/Ctrl + Enter` |
 | Search inside `.tex` editor | `Cmd/Ctrl + F` |

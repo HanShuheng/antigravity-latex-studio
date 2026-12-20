@@ -30,8 +30,8 @@
   - **引用**：通过 `updateModelContext()` 将选区作为带标签的引用 pill 挂载到 Antigravity 输入框，自动附带文件路径、精确行号（PDF 选区经由 SyncTeX 反查）、页码与原文片段。
   - **评论**：支持加入多条待发送引用队列，或按 `Cmd/Ctrl+Enter` 通过 `sendMessage()` 立即发送到当前对话让 Agent 修改。
 - **SyncTeX 双向定位**：
-  - **正向定位（源码 → PDF）**：按 `Cmd/Ctrl+J` 或点击「⇄ 定位PDF」，右侧自动滚动并用高亮框标出当前行对应区域。
-  - **反向定位（PDF → 源码）**：双击 PDF 任意位置，左侧自动切换对应 `.tex` 子文件并跳至精确行号。
+  - **正向定位（源码 → PDF）**：在 `.tex` 源码中按住 `⌘/Ctrl + 左键单击`、按 `⌘+⌥+J` / `⌘+J`，或点击「⇄ 定位PDF」，右侧自动滚动并用高亮框标出对应位置。
+  - **反向定位（PDF → 源码）**：在 PDF 页面中按住 `⌘/Ctrl + 左键单击`（或 Skim 风格 `⌘+⇧+左键`，或双击任意位置），左侧自动切换对应 `.tex` 子文件并跳至精确行号。
 - **智能引擎识别与诊断**：自动识别 `% !TEX root = ...`、`\documentclass[...]{subfiles}` 与 `% !TEX program = ...`（检测到 `fontspec`/`xeCJK`/`ctex`/`polyglossia` 自动切换 `xelatex`），优先调用 `latexmk -norc -synctex=1` 并在缺失 TeX Live 时降级 Tectonic，结构化解析日志错误与可选 `chktex` 静态检查。
 - **与 Agent 改稿实时同步**：轻量轮询文件与 PDF 时间戳，当 Antigravity 修改或重新编译论文时，工作台自动同步刷新。
 
@@ -83,8 +83,8 @@ npm install && npm run build
 | 操作 | 触发方式 |
 | --- | --- |
 | 保存并编译 | `Cmd/Ctrl + S` 或点击工具栏 **编译** |
-| 正向定位（`.tex` → PDF） | `Cmd/Ctrl + J` 或点击 **⇄ 定位PDF** |
-| 反向定位（PDF → `.tex`） | **双击** PDF 页面任意位置 |
+| 正向定位（`.tex` → PDF） | 在 `.tex` 中 `⌘/Ctrl + 左键单击`、`⌘+⌥+J` / `⌘+J`，或点击 **⇄ 定位PDF** |
+| 反向定位（PDF → `.tex`） | 在 PDF 上 `⌘/Ctrl + 左键单击`、`⌘+⇧+左键`，或 **双击** 页面 |
 | 引用到 Antigravity 输入框 | 在 `.tex` 或 PDF 划词 → 点击 **引用** |
 | 写评论并立即发送给 Agent | 在 `.tex` 或 PDF 划词 → 点击 **评论** → `Cmd/Ctrl + Enter` |
 | 源码内搜索 | `Cmd/Ctrl + F` |

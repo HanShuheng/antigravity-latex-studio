@@ -892,3 +892,12 @@ body {
   z-index: 1200;
   pointer-events: none;
 }
+
+/* Cmd/Ctrl + Left-Click SyncTeX pointer cursor */
+body.mod-key-held .editor-host .cm-content,
+body.mod-key-held .editor-host .cm-line,
+body.mod-key-held .pdf-page-wrapper,
+body.mod-key-held .textLayer,
+body.mod-key-held .textLayer :is(span, br) {
+  cursor: pointer !important;
+}
