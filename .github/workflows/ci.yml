@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build server and single-file MCP App UI
+        run: npm run build
+
+      - name: Verify bundle constraints
+        run: |
+          test -f dist/server.mjs
+          test -f dist/index.html
+          HTML_SIZE=$(wc -c < dist/index.html)
+          echo "dist/index.html size: ${HTML_SIZE} bytes"
+          test "${HTML_SIZE}" -gt 100000
+          test "${HTML_SIZE}" -lt 10485760
+
+      - name: Run MCP protocol smoke test
+        run: npm run test:smoke

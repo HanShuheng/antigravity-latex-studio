@@ -1,0 +1,56 @@
+{
+  "name": "antigravity-latex-studio",
+  "version": "1.0.0",
+  "description": "Split-pane LaTeX Studio MCP App plugin for Antigravity: multi-file .tex editor, live PDF preview, SyncTeX, and chat quote/comment actions.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Shuheng Han <https://github.com/HanShuheng>",
+  "homepage": "https://github.com/HanShuheng/antigravity-latex-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HanShuheng/antigravity-latex-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HanShuheng/antigravity-latex-studio/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "antigravity",
+    "latex",
+    "mcp",
+    "mcp-app",
+    "synctex",
+    "pdfjs",
+    "academic-writing",
+    "plugin"
+  ],
+  "scripts": {
+    "build:server": "esbuild src/server/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/server.mjs --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",
+    "build:app": "vite build",
+    "build": "npm run build:server && npm run build:app",
+    "typecheck": "tsc --noEmit",
+    "test:smoke": "node test/smoke.mjs",
+    "install:plugin": "bash scripts/install.sh"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.8.1",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/search": "^6.5.10",
+    "@codemirror/state": "^6.5.2",
+    "@codemirror/view": "^6.36.5",
+    "@lezer/highlight": "^1.2.1",
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "pdfjs-dist": "^4.10.38",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.5",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

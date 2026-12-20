@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LaTeX Studio</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="studio-root">
+      <!-- Top Toolbar -->
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <select id="file-select" class="select-control file-select" title="切换项目 .tex 文件"></select>
+          <button id="btn-open-path" class="icon-btn" title="切换或打开指定 .tex 文件路径">📂</button>
+          <select id="engine-select" class="select-control engine-select" title="选择编译引擎">
+            <option value="auto">Auto</option>
+            <option value="xelatex">XeLaTeX</option>
+            <option value="pdflatex">pdfLaTeX</option>
+            <option value="lualatex">LuaLaTeX</option>
+            <option value="tectonic">Tectonic</option>
+          </select>
+          <button id="btn-compile" class="primary-btn" title="保存并编译 (⌘S)">
+            <span id="compile-spinner" class="spinner hidden"></span>
+            <span id="compile-label">编译</span>
+          </button>
+          <label class="toggle-chip" title="编辑暂停或保存后自动重新编译">
+            <input type="checkbox" id="chk-autocompile" checked />
+            <span>自动编译</span>
+          </label>
+          <button id="btn-forward-sync" class="ghost-btn" title="将左侧当前光标行同步定位到右侧 PDF (⌘J)">
+            ⇄ 定位PDF
+          </button>
+        </div>
+
+        <div class="toolbar-right">
+          <button id="btn-diag-badge" class="status-pill hidden" title="查看编译诊断详情"></button>
+          <div class="zoom-group">
+            <button id="btn-zoom-out" class="icon-btn" title="缩小">−</button>
+            <button id="btn-zoom-fit" class="ghost-btn zoom-label" title="自适应右侧栏宽度">适应</button>
+            <button id="btn-zoom-in" class="icon-btn" title="放大">+</button>
+          </div>
+          <span id="page-indicator" class="page-indicator">0 / 0</span>
+        </div>
+      </header>
+
+      <!-- Path Open Bar (collapsible) -->
+      <div id="path-bar" class="subbar hidden">
+        <input
+          id="path-input"
+          type="text"
+          class="path-input"
+          placeholder="输入 .tex 文件绝对路径，或从下方检测到的项目选择..."
+        />
+        <button id="btn-path-go" class="primary-btn small">打开</button>
+        <button id="btn-path-close" class="icon-btn">✕</button>
+        <div id="discovered-list" class="discovered-list"></div>
+      </div>
+
+      <!-- Diagnostics Drawer (collapsible) -->
+      <div id="diag-drawer" class="diag-drawer hidden">
+        <div class="diag-header">
+          <span id="diag-title">编译诊断</span>
+          <div class="diag-actions">
+            <button id="btn-fix-errors" class="primary-btn small">让 Agent 修复报错</button>
+            <button id="btn-toggle-log" class="ghost-btn small">完整日志</button>
+            <button id="btn-diag-close" class="icon-btn">✕</button>
+          </div>
+        </div>
+        <div id="diag-list" class="diag-list"></div>
+        <pre id="diag-log" class="diag-log hidden"></pre>
+      </div>
+
+      <!-- Main Split Workspace -->
+      <main id="workspace" class="workspace">
+        <!-- Left Pane: TeX Editor -->
+        <section id="tex-pane" class="pane tex-pane">
+          <div class="pane-header">
+            <div class="pane-title">
+              <span id="active-file-label" class="mono-label">未打开文件</span>
+              <span id="dirty-dot" class="dirty-dot hidden" title="有未保存修改">●</span>
+            </div>
+            <div class="pane-actions">
+              <span class="hint-text">选中代码可引用 / 评论</span>
+              <button id="btn-open-native" class="ghost-btn tiny" title="在 Antigravity 编辑器标签页中打开">
+                外部打开
+              </button>
+            </div>
+          </div>
+          <div id="editor-host" class="editor-host"></div>
+        </section>
+
+        <!-- Resizer -->
+        <div id="resizer" class="resizer" title="拖拽调整左右宽度（双击重置）"></div>
+
+        <!-- Right Pane: Live PDF Preview -->
+        <section id="pdf-pane" class="pane pdf-pane">
+          <div class="pane-header">
+            <div class="pane-title">
+              <span id="pdf-status-label" class="mono-label">PDF 实时渲染</span>
+            </div>
+            <div class="pane-actions">
+              <span class="hint-text">划词可引用/评论 · 双击跳源码</span>
+            </div>
+          </div>
+          <div id="pdf-scroll" class="pdf-scroll">
+            <div id="pdf-empty" class="empty-state">
+              <p>打开或编译 `.tex` 文件后，此处将实时渲染 PDF。</p>
+            </div>
+            <div id="pdf-pages" class="pdf-pages"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Bottom Pending Quotes & Comments Tray -->
+      <footer id="quotes-tray" class="quotes-tray hidden">
+        <div class="quotes-tray-header">
+          <span id="quotes-count" class="quotes-count">已挂载到对话框：0 处</span>
+          <div class="quotes-tray-actions">
+            <button id="btn-send-all-quotes" class="primary-btn small">一键全部发送到对话</button>
+            <button id="btn-clear-quotes" class="ghost-btn small">清空</button>
+          </div>
+        </div>
+        <div id="quotes-chips" class="quotes-chips"></div>
+      </footer>
+
+      <!-- Floating Selection Popover (Shared by Left TeX & Right PDF) -->
+      <div id="selection-popover" class="selection-popover hidden">
+        <div class="popover-bar">
+          <span id="popover-loc" class="popover-loc"></span>
+          <div class="popover-btns">
+            <button id="btn-pop-quote" class="pop-btn primary" title="作为引用标签挂载到 Antigravity 输入框">
+              引用
+            </button>
+            <button id="btn-pop-comment" class="pop-btn" title="添加评论并发送或挂载到 Antigravity">
+              评论
+            </button>
+            <button id="btn-pop-jump" class="pop-btn" title="同步定位到另一侧">定位</button>
+            <button id="btn-pop-close" class="pop-btn subtle">✕</button>
+          </div>
+        </div>
+        <div id="popover-comment-box" class="popover-comment-box hidden">
+          <div id="popover-excerpt" class="popover-excerpt"></div>
+          <textarea
+            id="popover-textarea"
+            class="popover-textarea"
+            rows="2"
+            placeholder="输入评论或修改要求… (⌘Enter 直接发送到对话)"
+          ></textarea>
+          <div class="popover-comment-actions">
+            <button id="btn-pop-attach-comment" class="ghost-btn small">加入引用队列</button>
+            <button id="btn-pop-send-comment" class="primary-btn small">立即发送到对话</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast hidden"></div>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

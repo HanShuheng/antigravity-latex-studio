@@ -1,0 +1,21 @@
+{
+  "name": "latex-studio",
+  "displayName": "LaTeX Studio",
+  "version": "1.0.0",
+  "description": "Split-pane LaTeX workspace for Antigravity: multi-file .tex editor on the left, live PDF preview on the right, SyncTeX bidirectional sync, and text-selection quote/comment directly into chat.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Shuheng Han",
+    "url": "https://github.com/HanShuheng"
+  },
+  "homepage": "https://github.com/HanShuheng/antigravity-latex-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HanShuheng/antigravity-latex-studio"
+  },
+  "suggestedPrompts": [
+    "Open LaTeX Studio for the main TeX file in this workspace",
+    "Compile the LaTeX project and refresh the side-pane PDF preview",
+    "Run latex_doctor to verify local TeX Live, XeLaTeX, and SyncTeX"
+  ]
+}

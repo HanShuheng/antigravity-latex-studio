@@ -1,0 +1,795 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  registerAppResource,
+  registerAppTool,
+  RESOURCE_MIME_TYPE,
+} from "@modelcontextprotocol/ext-apps/server";
+import { z } from "zod";
+import {
+  compileLatex,
+  detectPreferredEngine,
+  detectTeXEnvironment,
+  discoverProjectFiles,
+  discoverRootTexFiles,
+  resolveTexRoot,
+  type CompileResult,
+  type TexEngine,
+} from "./tex_engine.js";
+import { synctexForward, synctexReverse } from "./synctex.js";
+
+const APP_URI = "ui://latex-studio/app.html";
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function parseDataDir(): string {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith("--data-dir=")) {
+      const val = arg.slice("--data-dir=".length).trim();
+      if (val) return path.resolve(val);
+    }
+  }
+  return path.join(os.homedir(), ".gemini", "config", "plugins", "latex-studio", ".data");
+}
+
+const DATA_DIR = parseDataDir();
+const STATE_PATH = path.join(DATA_DIR, "state.json");
+
+interface QuoteRecord {
+  id: string;
+  source: "tex" | "pdf";
+  file: string;
+  relFile: string;
+  startLine?: number;
+  endLine?: number;
+  page?: number;
+  selectedText: string;
+  comment?: string;
+  createdAt: number;
+}
+
+interface PersistedState {
+  lastRootFile?: string;
+  lastActiveFile?: string;
+  recentProjects: string[];
+  quotesByRoot: Record<string, QuoteRecord[]>;
+}
+
+function loadState(): PersistedState {
+  try {
+    if (fs.existsSync(STATE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8")) as Partial<PersistedState>;
+      return {
+        lastRootFile: raw.lastRootFile,
+        lastActiveFile: raw.lastActiveFile,
+        recentProjects: Array.isArray(raw.recentProjects) ? raw.recentProjects : [],
+        quotesByRoot: raw.quotesByRoot && typeof raw.quotesByRoot === "object" ? raw.quotesByRoot : {},
+      };
+    }
+  } catch {
+    // ignore corrupt state
+  }
+  return { recentProjects: [], quotesByRoot: {} };
+}
+
+function saveState(state: PersistedState): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // ignore write failures
+  }
+}
+
+function recordRecentProject(rootFile: string, activeFile?: string): PersistedState {
+  const state = loadState();
+  state.lastRootFile = rootFile;
+  if (activeFile) state.lastActiveFile = activeFile;
+  state.recentProjects = [
+    rootFile,
+    ...state.recentProjects.filter((p) => p !== rootFile && fs.existsSync(p)),
+  ].slice(0, 12);
+  saveState(state);
+  return state;
+}
+
+function resolveAppHtmlPath(): string {
+  const envPath = process.env.LATEX_STUDIO_APP_HTML;
+  if (envPath && fs.existsSync(envPath)) return envPath;
+  const indexPath = path.resolve(__dirname, "index.html");
+  if (fs.existsSync(indexPath)) return indexPath;
+  const distPath = path.resolve(__dirname, "app.html");
+  if (fs.existsSync(distPath)) return distPath;
+  return path.resolve(__dirname, "..", "dist", "index.html");
+}
+
+function uriToFsPath(uri: string): string | null {
+  try {
+    if (uri.startsWith("file://")) {
+      return fileURLToPath(uri);
+    }
+    return path.resolve(uri);
+  } catch {
+    return null;
+  }
+}
+
+async function getWorkspaceDirs(server: McpServer): Promise<string[]> {
+  const dirs: string[] = [];
+  try {
+    const clientCaps = server.server.getClientCapabilities();
+    if (clientCaps?.roots) {
+      const res = await Promise.race([
+        server.server.listRoots(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      if (res?.roots) {
+        for (const root of res.roots) {
+          const fsPath = uriToFsPath(root.uri);
+          if (fsPath && fs.existsSync(fsPath)) dirs.push(fsPath);
+        }
+      }
+    }
+  } catch {
+    // client may not support roots/list
+  }
+  const cwd = process.cwd();
+  if (
+    cwd &&
+    !cwd.includes(`${path.sep}.gemini${path.sep}config${path.sep}plugins${path.sep}`) &&
+    fs.existsSync(cwd)
+  ) {
+    dirs.push(cwd);
+  }
+  return Array.from(new Set(dirs));
+}
+
+function buildStudioPayload(options: {
+  rootFile: string | null;
+  activeFile: string | null;
+  jumpLine?: number | null;
+  discoveredRoots: Array<{ path: string; name: string; dir: string; mtimeMs: number }>;
+  compileResult?: CompileResult | null;
+}) {
+  const state = loadState();
+  if (!options.rootFile || !fs.existsSync(options.rootFile)) {
+    return {
+      rootFile: null,
+      activeFile: null,
+      jumpLine: null,
+      engine: "xelatex",
+      projectFiles: [],
+      discoveredRoots: options.discoveredRoots,
+      recentProjects: state.recentProjects.filter((p) => fs.existsSync(p)),
+      pdfPath: null,
+      pdfExists: false,
+      pdfMtimeMs: null,
+      pdfSize: null,
+      synctexExists: false,
+      compileResult: options.compileResult ?? null,
+      quotes: [],
+    };
+  }
+
+  const rootFile = path.resolve(options.rootFile);
+  const rootDir = path.dirname(rootFile);
+  const stem = path.basename(rootFile, path.extname(rootFile));
+  const pdfPath = path.join(rootDir, `${stem}.pdf`);
+  const synctexPath = path.join(rootDir, `${stem}.synctex.gz`);
+  const projectFiles = discoverProjectFiles(rootFile);
+  const activeFile =
+    options.activeFile && fs.existsSync(options.activeFile)
+      ? path.resolve(options.activeFile)
+      : rootFile;
+  const pdfExists = fs.existsSync(pdfPath);
+  const pdfStat = pdfExists ? fs.statSync(pdfPath) : null;
+
+  const updatedState = recordRecentProject(rootFile, activeFile);
+
+  return {
+    rootFile,
+    activeFile,
+    jumpLine: options.jumpLine ?? null,
+    engine: detectPreferredEngine(rootFile),
+    projectFiles,
+    discoveredRoots: options.discoveredRoots,
+    recentProjects: updatedState.recentProjects,
+    pdfPath,
+    pdfExists,
+    pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
+    pdfSize: pdfStat ? pdfStat.size : null,
+    synctexExists: fs.existsSync(synctexPath),
+    compileResult: options.compileResult ?? null,
+    quotes: updatedState.quotesByRoot[rootFile] ?? [],
+  };
+}
+
+const server = new McpServer(
+  {
+    name: "latex-studio",
+    version: "1.0.0",
+  },
+  {
+    capabilities: {
+      tools: {},
+      resources: {},
+    },
+  }
+);
+
+// 1. Register the self-contained single-file HTML MCP App UI resource
+registerAppResource(
+  server,
+  "LaTeX Studio App",
+  APP_URI,
+  {
+    description: "Split-pane LaTeX editor and live PDF preview with SyncTeX and chat quote/comment actions.",
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => {
+    const htmlPath = resolveAppHtmlPath();
+    const html = fs.readFileSync(htmlPath, "utf8");
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  }
+);
+
+// 2. Primary model-visible + side-pane entrypoint tool: open_latex_studio
+registerAppTool(
+  server,
+  "open_latex_studio",
+  {
+    title: "LaTeX Studio",
+    description:
+      "Open or refresh the split-pane LaTeX Studio (left: multi-file .tex source editor, right: live PDF preview with SyncTeX and direct chat quote/comment). All arguments are optional.",
+    inputSchema: {
+      tex_file: z
+        .string()
+        .optional()
+        .describe("Absolute path to a .tex file (root or subfile). Auto-discovers from workspace if omitted."),
+      active_file: z
+        .string()
+        .optional()
+        .describe("Specific .tex file to show in the left editor pane."),
+      line: z.number().int().positive().optional().describe("Optional 1-based line number to jump to."),
+      compile: z
+        .boolean()
+        .optional()
+        .describe("Compile the project before refreshing the preview (default: true if PDF does not yet exist)."),
+      engine: z
+        .enum(["auto", "xelatex", "pdflatex", "lualatex", "tectonic"])
+        .optional()
+        .describe("LaTeX engine override; defaults to auto-detection from % !TEX program or packages."),
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+      },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          {
+            type: "aux_pane",
+            title: "LaTeX Studio",
+            hideFloatingComposer: true,
+          },
+        ],
+      },
+    },
+  },
+  async (args) => {
+    const workspaceDirs = await getWorkspaceDirs(server);
+    const discoveredRoots = discoverRootTexFiles(workspaceDirs);
+    const state = loadState();
+
+    let requestedTex: string | null = args.tex_file ? path.resolve(args.tex_file) : null;
+    if (requestedTex && !fs.existsSync(requestedTex)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `TeX file not found: ${requestedTex}` }],
+      };
+    }
+
+    let rootFile: string | null = null;
+    let activeFile: string | null = args.active_file ? path.resolve(args.active_file) : null;
+
+    if (requestedTex) {
+      rootFile = resolveTexRoot(requestedTex);
+      if (!activeFile) activeFile = requestedTex;
+    } else {
+      // Entrypoint launch with {}: prefer workspace root match, then last opened project
+      const lastRoot = state.lastRootFile && fs.existsSync(state.lastRootFile) ? state.lastRootFile : null;
+      const lastInWorkspace =
+        lastRoot && workspaceDirs.some((d) => lastRoot.startsWith(path.resolve(d) + path.sep));
+      if (lastInWorkspace && lastRoot) {
+        rootFile = lastRoot;
+        activeFile =
+          state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot;
+      } else if (discoveredRoots.length > 0) {
+        rootFile = discoveredRoots[0].path;
+        activeFile = rootFile;
+      } else if (lastRoot) {
+        rootFile = lastRoot;
+        activeFile =
+          state.lastActiveFile && fs.existsSync(state.lastActiveFile) ? state.lastActiveFile : lastRoot;
+      }
+    }
+
+    let compileResult: CompileResult | null = null;
+    if (rootFile) {
+      const stem = path.basename(rootFile, path.extname(rootFile));
+      const pdfPath = path.join(path.dirname(rootFile), `${stem}.pdf`);
+      const shouldCompile = args.compile === true || (args.compile !== false && !fs.existsSync(pdfPath));
+      if (shouldCompile) {
+        compileResult = await compileLatex({
+          texFile: rootFile,
+          engine: (args.engine as TexEngine) ?? "auto",
+          runChktex: false,
+        });
+      }
+    }
+
+    const payload = buildStudioPayload({
+      rootFile,
+      activeFile,
+      jumpLine: args.line ?? null,
+      discoveredRoots,
+      compileResult,
+    });
+
+    const summaryLines: string[] = [];
+    if (!payload.rootFile) {
+      summaryLines.push(
+        "Opened LaTeX Studio. No .tex file was auto-discovered; enter a .tex path in the top bar or call open_latex_studio with tex_file."
+      );
+    } else {
+      summaryLines.push(`LaTeX Studio opened: ${payload.rootFile}`);
+      summaryLines.push(`Active editor file: ${payload.activeFile}`);
+      summaryLines.push(`Project files: ${payload.projectFiles.length}, Engine: ${payload.engine}`);
+      summaryLines.push(
+        `PDF: ${payload.pdfExists ? `${payload.pdfPath} (${payload.pdfSize} bytes)` : "not yet built"} | SyncTeX: ${payload.synctexExists ? "available" : "unavailable"}`
+      );
+      if (compileResult) {
+        summaryLines.push(
+          `Compile: ${compileResult.ok ? "PASSED" : "FAILED"} (${compileResult.compiler}/${compileResult.engine}, ${compileResult.durationMs}ms, ${compileResult.errors.length} errors, ${compileResult.warnings.length} warnings)`
+        );
+        if (!compileResult.ok && compileResult.errors.length > 0) {
+          for (const e of compileResult.errors.slice(0, 5)) {
+            summaryLines.push(`  - ${e.relFile}:${e.line ?? "?"}: ${e.message}`);
+          }
+        }
+      }
+    }
+
+    return {
+      content: [{ type: "text", text: summaryLines.join("\n") }],
+      structuredContent: payload as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+// 3. Model-visible compile tool (for headless/automated builds without reopening UI)
+server.registerTool(
+  "latex_compile",
+  {
+    title: "Compile LaTeX Project",
+    description:
+      "Compile a .tex file (resolving % !TEX root / subfiles and % !TEX program automatically) with latexmk/TeX Live or Tectonic fallback, preserving previous PDF on failure and returning structured diagnostics.",
+    inputSchema: {
+      tex_file: z.string().describe("Absolute path to the .tex file (root or subfile)."),
+      engine: z.enum(["auto", "xelatex", "pdflatex", "lualatex", "tectonic"]).optional(),
+      output_dir: z.string().optional(),
+      run_chktex: z.boolean().optional().describe("Also run ChkTeX linter on tex_file."),
+    },
+  },
+  async (args) => {
+    const abs = path.resolve(args.tex_file);
+    if (!fs.existsSync(abs)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `TeX file not found: ${abs}` }],
+      };
+    }
+    const res = await compileLatex({
+      texFile: abs,
+      engine: (args.engine as TexEngine) ?? "auto",
+      outputDir: args.output_dir,
+      runChktex: args.run_chktex ?? false,
+    });
+
+    const lines = [
+      `Status: ${res.ok ? "PASSED" : "FAILED"} (exit ${res.exitCode}, ${res.durationMs}ms)`,
+      `Root: ${res.rootFile}`,
+      `Compiler: ${res.compiler} (${res.engine})`,
+      `PDF: ${res.pdfExists ? `${res.pdfPath} (${res.pdfSize} bytes)` : "not created"}${res.preservedPreviousPdf ? " [preserved previous PDF]" : ""}`,
+      `SyncTeX: ${res.synctexExists ? "ready" : "missing"}`,
+      `Errors: ${res.errors.length}, Warnings: ${res.warnings.length}`,
+    ];
+    for (const err of res.errors.slice(0, 12)) {
+      lines.push(`ERROR ${err.relFile}:${err.line ?? "?"}: ${err.message}`);
+    }
+    for (const warn of res.warnings.slice(0, 12)) {
+      lines.push(`WARN  ${warn.relFile}:${warn.line ?? "?"}: ${warn.message}`);
+    }
+    if (!res.ok && res.logTail) {
+      lines.push("\n--- Build log tail ---\n" + res.logTail.slice(-2500));
+    }
+
+    return {
+      isError: !res.ok,
+      content: [{ type: "text", text: lines.join("\n") }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+// 4. Model-visible doctor tool
+server.registerTool(
+  "latex_doctor",
+  {
+    title: "LaTeX Environment Doctor",
+    description:
+      "Inspect local TeX Live / MacTeX, Tectonic, SyncTeX, ChkTeX, and pdftoppm readiness and optionally run a small smoke compilation.",
+    inputSchema: {
+      smoke_test: z.boolean().optional().describe("Run a temporary smoke compile test (default: true)."),
+    },
+  },
+  async (args) => {
+    const info = await detectTeXEnvironment(args.smoke_test ?? true);
+    const lines = [
+      `Status: ${info.status}`,
+      `Active TeX bin: ${info.activeBinDir ?? "none"}`,
+      `TEXMFROOT: ${info.texmfroot ?? "unknown"}`,
+      "Tools:",
+      ...Object.entries(info.tools).map(
+        ([name, t]) => `  - ${name}: ${t.path ?? "missing"}${t.version ? ` (${t.version})` : ""}`
+      ),
+    ];
+    if (info.missingRequired.length) {
+      lines.push(`Missing required: ${info.missingRequired.join(", ")}`);
+    }
+    if (info.missingRecommended.length) {
+      lines.push(`Missing recommended: ${info.missingRecommended.join(", ")}`);
+    }
+    if (info.smokeTest) {
+      lines.push(
+        `Smoke test (${info.smokeTest.engine}): ${info.smokeTest.passed ? "PASSED" : "FAILED"}`
+      );
+    }
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+      structuredContent: info as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+// ================= APP-ONLY TOOLS (hidden from model, callable by UI) =================
+
+const APP_ONLY_META = {
+  ui: {
+    visibility: ["app" as const],
+  },
+};
+
+registerAppTool(
+  server,
+  "app_read_file",
+  {
+    description: "Read a project .tex/.bib file for the left editor pane.",
+    inputSchema: {
+      file_path: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ file_path }) => {
+    const abs = path.resolve(file_path);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `File not found: ${abs}` }],
+      };
+    }
+    const content = fs.readFileSync(abs, "utf8");
+    const stat = fs.statSync(abs);
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: {
+        path: abs,
+        content,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_write_file",
+  {
+    description: "Save edits from the left .tex editor pane to disk.",
+    inputSchema: {
+      file_path: z.string(),
+      content: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ file_path, content }) => {
+    const abs = path.resolve(file_path);
+    const ext = path.extname(abs).toLowerCase();
+    const allowed = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
+    if (!allowed.has(ext)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Refusing to write unsupported file extension: ${ext}` }],
+      };
+    }
+    fs.writeFileSync(abs, content, "utf8");
+    const stat = fs.statSync(abs);
+    return {
+      content: [{ type: "text", text: "saved" }],
+      structuredContent: {
+        path: abs,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_compile",
+  {
+    description: "Compile the current LaTeX root file from the UI and return structured diagnostics.",
+    inputSchema: {
+      root_file: z.string(),
+      active_file: z.string().optional(),
+      engine: z.enum(["auto", "xelatex", "pdflatex", "lualatex", "tectonic"]).optional(),
+      run_chktex: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ root_file, active_file, engine, run_chktex }) => {
+    const res = await compileLatex({
+      texFile: root_file,
+      engine: (engine as TexEngine) ?? "auto",
+      runChktex: run_chktex ?? false,
+    });
+    const projectFiles = discoverProjectFiles(res.rootFile);
+    if (active_file) {
+      recordRecentProject(res.rootFile, path.resolve(active_file));
+    }
+    return {
+      content: [{ type: "text", text: res.ok ? "compiled" : "failed" }],
+      structuredContent: {
+        compileResult: res,
+        projectFiles,
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_get_pdf",
+  {
+    description: "Fetch rendered PDF binary in base64 chunks to bypass single-result payload limits.",
+    inputSchema: {
+      pdf_path: z.string(),
+      chunk_index: z.number().int().min(0).optional(),
+      chunk_size: z.number().int().min(65536).max(600000).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ pdf_path, chunk_index = 0, chunk_size = 450_000 }) => {
+    const abs = path.resolve(pdf_path);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `PDF not found: ${abs}` }],
+      };
+    }
+    const stat = fs.statSync(abs);
+    const totalBytes = stat.size;
+    const totalChunks = Math.max(1, Math.ceil(totalBytes / chunk_size));
+    const safeIndex = Math.min(chunk_index, totalChunks - 1);
+    const start = safeIndex * chunk_size;
+    const length = Math.min(chunk_size, Math.max(0, totalBytes - start));
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(abs, "r");
+    try {
+      fs.readSync(fd, buf, 0, length, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: {
+        chunkBase64: buf.toString("base64"),
+        chunkIndex: safeIndex,
+        totalChunks,
+        totalBytes,
+        mtimeMs: stat.mtimeMs,
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_synctex_reverse",
+  {
+    description: "Map a PDF page coordinate (page, x, y in PDF points from top-left) to a .tex file and line.",
+    inputSchema: {
+      pdf_path: z.string(),
+      page: z.number().int().positive(),
+      x: z.number(),
+      y: z.number(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ pdf_path, page, x, y }) => {
+    const res = await synctexReverse(pdf_path, page, x, y);
+    return {
+      content: [{ type: "text", text: res.ok ? "ok" : res.error ?? "miss" }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_synctex_forward",
+  {
+    description: "Map a .tex file line to PDF page highlight coordinates.",
+    inputSchema: {
+      pdf_path: z.string(),
+      tex_file: z.string(),
+      line: z.number().int().positive(),
+      column: z.number().int().positive().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ pdf_path, tex_file, line, column }) => {
+    const res = await synctexForward(pdf_path, tex_file, line, column ?? 1);
+    return {
+      content: [{ type: "text", text: res.ok ? "ok" : res.error ?? "miss" }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_poll_state",
+  {
+    description: "Lightweight file/PDF mtime check so the UI auto-refreshes when the agent edits or compiles files.",
+    inputSchema: {
+      root_file: z.string(),
+      active_file: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ root_file, active_file }) => {
+    const absRoot = path.resolve(root_file);
+    const absActive = path.resolve(active_file);
+    const stem = path.basename(absRoot, path.extname(absRoot));
+    const pdfPath = path.join(path.dirname(absRoot), `${stem}.pdf`);
+    const synctexPath = path.join(path.dirname(absRoot), `${stem}.synctex.gz`);
+    const activeStat = fs.existsSync(absActive) ? fs.statSync(absActive) : null;
+    const pdfStat = fs.existsSync(pdfPath) ? fs.statSync(pdfPath) : null;
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: {
+        activeFileMtimeMs: activeStat ? activeStat.mtimeMs : null,
+        pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
+        pdfExists: pdfStat !== null,
+        pdfSize: pdfStat ? pdfStat.size : null,
+        synctexExists: fs.existsSync(synctexPath),
+      },
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_open_project",
+  {
+    description: "Switch to another .tex file/project from the UI.",
+    inputSchema: {
+      tex_file: z.string(),
+      compile: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ tex_file, compile }) => {
+    const abs = path.resolve(tex_file.replace(/^~(?=\/|$)/, os.homedir()));
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `TeX file not found: ${abs}` }],
+      };
+    }
+    const rootFile = resolveTexRoot(abs);
+    let compileResult: CompileResult | null = null;
+    if (compile) {
+      compileResult = await compileLatex({ texFile: rootFile, engine: "auto" });
+    }
+    const workspaceDirs = await getWorkspaceDirs(server);
+    const discoveredRoots = discoverRootTexFiles(workspaceDirs);
+    const payload = buildStudioPayload({
+      rootFile,
+      activeFile: abs,
+      discoveredRoots,
+      compileResult,
+    });
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: payload as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_save_quotes",
+  {
+    description: "Persist pending quotes/comments for a LaTeX project.",
+    inputSchema: {
+      root_file: z.string(),
+      quotes: z.array(
+        z.object({
+          id: z.string(),
+          source: z.enum(["tex", "pdf"]),
+          file: z.string(),
+          relFile: z.string(),
+          startLine: z.number().optional(),
+          endLine: z.number().optional(),
+          page: z.number().optional(),
+          selectedText: z.string(),
+          comment: z.string().optional(),
+          createdAt: z.number(),
+        })
+      ),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ root_file, quotes }) => {
+    const state = loadState();
+    state.quotesByRoot[path.resolve(root_file)] = quotes;
+    saveState(state);
+    return {
+      content: [{ type: "text", text: "saved" }],
+      structuredContent: { count: quotes.length },
+    };
+  }
+);
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error("[latex-studio] Fatal error:", err);
+  process.exit(1);
+});
