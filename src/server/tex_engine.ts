@@ -498,6 +498,15 @@ const TREE_SKIP_DIRS = new Set(["node_modules", "__pycache__", "dist"]);
 const TREE_EDITABLE_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
 const TREE_KEEP_EXTS = new Set([
   ...TREE_EDITABLE_EXTS,
+  ".py",
+  ".sh",
+  ".js",
+  ".ts",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".csv",
   ".pdf",
   ".png",
   ".jpg",

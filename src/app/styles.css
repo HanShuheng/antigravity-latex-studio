@@ -426,42 +426,79 @@ body {
   position: relative;
 }
 
-/* Collapsible File Tree */
+/* Collapsible File Tree (Antigravity Workspace Explorer Style) */
 .tree-pane {
-  width: 215px;
-  min-width: 160px;
-  max-width: 300px;
+  width: 224px;
+  min-width: 165px;
+  max-width: 310px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg-secondary);
-  border-right: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  border-right: 1px solid var(--border-secondary);
+}
+
+.tree-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  padding: 0 8px 0 12px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.tree-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+}
+
+.tree-chevron {
+  opacity: 0.7;
+}
+
+.tree-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .tree-content {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px 0 12px;
+  padding: 2px 6px 14px;
+}
+
+.tree-children {
+  margin-left: 11px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-secondary);
 }
 
 .tree-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding-right: 8px;
+  gap: 7px;
+  height: 27px;
+  padding: 0 8px;
+  border-radius: 6px;
   cursor: pointer;
-  font-size: 12px;
+  font-family: var(--font-ui);
+  font-size: 13px;
   color: var(--text-primary);
   user-select: none;
   white-space: nowrap;
 }
 
 .tree-row:hover {
-  background: var(--bg-tertiary);
+  background: var(--bg-secondary);
 }
 
 .tree-row.active {
@@ -470,37 +507,45 @@ body {
   font-weight: 500;
 }
 
+.tree-row.root-dir {
+  font-weight: 500;
+}
+
 .tree-row.muted {
   color: var(--text-secondary);
 }
 
-.tree-caret {
-  width: 12px;
-  text-align: center;
-  font-size: 10px;
-  color: var(--text-tertiary);
+.tree-icon {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
 }
 
-.tree-icon {
-  font-size: 12px;
-  flex-shrink: 0;
+.tree-tex-glyph {
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: 700;
+  font-size: 13.5px;
+  color: #2563eb;
+  line-height: 1;
 }
 
 .tree-name {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-family: var(--font-ui);
+  font-size: 13px;
 }
 
 .tree-badge {
   margin-left: auto;
-  padding: 0 4px;
-  border-radius: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
   flex-shrink: 0;
 }

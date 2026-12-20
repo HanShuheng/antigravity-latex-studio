@@ -159,7 +159,6 @@ const el = {
 
   workspace: document.getElementById("workspace") as HTMLElement,
   treePane: document.getElementById("tree-pane") as HTMLElement,
-  workspaceName: document.getElementById("workspace-name") as HTMLSpanElement,
   btnTreeRefresh: document.getElementById("btn-tree-refresh") as HTMLButtonElement,
   btnTreeClose: document.getElementById("btn-tree-close") as HTMLButtonElement,
   treeContent: document.getElementById("tree-content") as HTMLDivElement,
@@ -357,7 +356,7 @@ function initEditor(initialText = "") {
           },
         }),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged && !state.suppressEditorChange) {
+          if (update.docChanged && !state.suppressEditorChange && isEditableFile(state.activeFile)) {
             setDirty(true);
             scheduleAutoCompile();
           }
@@ -449,8 +448,22 @@ async function openEditorFile(filePath: string, jumpLine?: number | null, preser
   renderWorkspaceTree();
 }
 
+const EDITABLE_EXTS = new Set([".tex", ".bib", ".cls", ".sty", ".dtx", ".ins", ".md", ".txt", ".cfg"]);
+const READABLE_SCRIPT_EXTS = new Set([".py", ".sh", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".csv"]);
+
+function isEditableFile(filePath: string | null): boolean {
+  if (!filePath) return false;
+  const dot = filePath.lastIndexOf(".");
+  if (dot < 0) return false;
+  return EDITABLE_EXTS.has(filePath.slice(dot).toLowerCase());
+}
+
 async function saveActiveFile(): Promise<boolean> {
   if (!state.activeFile || !editorView) return false;
+  if (!isEditableFile(state.activeFile)) {
+    showToast("该脚本文件为只读预览（仅支持保存 LaTeX 相关文件）", 2200);
+    return false;
+  }
   const content = editorView.state.doc.toString();
   const res = await callTool<{ mtimeMs: number }>("app_write_file", {
     file_path: state.activeFile,
@@ -536,7 +549,7 @@ async function saveAndCompile(saveFirst = true) {
   }
   setCompilingUI(true);
   try {
-    if (saveFirst && state.dirty) {
+    if (saveFirst && state.dirty && isEditableFile(state.activeFile)) {
       await saveActiveFile();
     }
     const { compileResult, projectFiles } = await callTool<{
@@ -1149,59 +1162,78 @@ function setTreeVisible(visible: boolean) {
   }
 }
 
-function fileTreeIcon(node: WorkspaceTreeNode): string {
-  if (node.path === state.rootFile) return "★";
+function makeSvgIcon(svgInner: string): HTMLElement {
+  const span = document.createElement("span");
+  span.className = "tree-icon";
+  span.innerHTML = svgInner;
+  return span;
+}
+
+function createTreeIcon(node: WorkspaceTreeNode): HTMLElement {
+  if (node.type === "dir") {
+    const color =
+      node.name === "tools" ? "#8b5cf6" : node.name === "build" ? "#6366f1" : "#64748b";
+    return makeSvgIcon(
+      `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="${color}" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 4.2A1.4 1.4 0 0 1 3.2 2.8h2.8l1.2 1.4h5.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4z"/></svg>`
+    );
+  }
+
   switch (node.ext) {
-    case ".tex":
-      return "📄";
-    case ".bib":
-      return "📚";
+    case ".tex": {
+      const span = document.createElement("span");
+      span.className = "tree-icon tree-tex-glyph";
+      span.textContent = "T";
+      return span;
+    }
     case ".pdf":
-      return "📕";
-    case ".png":
-    case ".jpg":
-    case ".jpeg":
-    case ".svg":
-    case ".eps":
-      return "🖼";
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#ef4444" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2.2h6.2l3 3v8.6a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z"/><path d="M9.5 2.2v3.2h3.2"/><path d="M5.2 10.6c1.1-2.4 2.3-3.5 2.8-3.5s.6 1.5-.2 2.7c-.8 1.2-2.2 1.5-2.6.8zm1.8-.3c1.2-.6 2.9-.7 3.8-.2"/></svg>`
+      );
+    case ".cls":
+    case ".sty":
+    case ".dtx":
+    case ".ins":
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4.5L2.2 8l3.3 3.5"/><path d="M10.5 4.5L13.8 8l-3.3 3.5"/><path d="M9 3.2L7 12.8"/></svg>`
+      );
+    case ".bib":
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#6366f1" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2.8h4.2a1.6 1.6 0 0 1 1.6 1.6v8.8a1.2 1.2 0 0 0-1.2-1.2H3z"/><path d="M13 2.8H8.8a1.6 1.6 0 0 0-1.6 1.6v8.8a1.2 1.2 0 0 1 1.2-1.2H13z"/></svg>`
+      );
+    case ".py":
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#0d9488" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 6.2V4.1a1.6 1.6 0 0 1 1.6-1.6h2.2a1.6 1.6 0 0 1 1.6 1.6v2.1a1.4 1.4 0 0 1-1.4 1.4H6.5A1.4 1.4 0 0 0 5.1 9v2.9a1.6 1.6 0 0 0 1.6 1.6h2.2a1.6 1.6 0 0 0 1.6-1.6V9.8"/><circle cx="7.1" cy="4.3" r="0.6" fill="#0d9488"/><circle cx="8.9" cy="11.7" r="0.6" fill="#0d9488"/></svg>`
+      );
+    case ".sh":
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#10b981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5l3.5 3.2L3 10.9"/><path d="M8.5 11.2h4.5"/></svg>`
+      );
     default:
-      return "📝";
+      return makeSvgIcon(
+        `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2.2h6.2l3 3v8.6a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z"/><path d="M9.5 2.2v3.2h3.2"/></svg>`
+      );
   }
 }
 
 function renderWorkspaceTree() {
   el.treeContent.innerHTML = "";
   const root = state.workspaceTree;
-  if (!root) {
-    el.workspaceName.textContent = "工作区";
-    el.workspaceName.title = "";
-    return;
-  }
+  if (!root) return;
 
-  el.workspaceName.textContent = root.name;
-  el.workspaceName.title = root.path;
-
-  const renderNode = (node: WorkspaceTreeNode, depth: number) => {
+  const renderNode = (node: WorkspaceTreeNode, container: HTMLElement, isRoot = false) => {
     const row = document.createElement("div");
     row.className = "tree-row";
-    row.style.paddingLeft = `${8 + depth * 12}px`;
-    row.title = node.relPath;
+    if (isRoot) row.classList.add("root-dir");
+    row.title = node.relPath === "." ? node.path : node.relPath;
 
     if (node.type === "dir") {
       const expanded = state.expandedDirs.has(node.path);
-      const caret = document.createElement("span");
-      caret.className = "tree-caret";
-      caret.textContent = expanded ? "▾" : "▸";
-
-      const icon = document.createElement("span");
-      icon.className = "tree-icon";
-      icon.textContent = expanded ? "📂" : "📁";
-
+      const icon = createTreeIcon(node);
       const name = document.createElement("span");
       name.className = "tree-name";
       name.textContent = node.name;
 
-      row.append(caret, icon, name);
+      row.append(icon, name);
       row.addEventListener("click", () => {
         if (state.expandedDirs.has(node.path)) {
           state.expandedDirs.delete(node.path);
@@ -1210,32 +1242,30 @@ function renderWorkspaceTree() {
         }
         renderWorkspaceTree();
       });
-      el.treeContent.appendChild(row);
+      container.appendChild(row);
 
-      if (expanded && node.children) {
+      if (expanded && node.children && node.children.length > 0) {
+        const childrenWrap = document.createElement("div");
+        childrenWrap.className = "tree-children";
         for (const child of node.children) {
-          renderNode(child, depth + 1);
+          renderNode(child, childrenWrap, false);
         }
+        container.appendChild(childrenWrap);
       }
       return;
     }
 
     const isActive = node.path === state.activeFile || node.path === state.pdfPath;
     if (isActive) row.classList.add("active");
-    if (!node.editable && node.ext !== ".pdf") row.classList.add("muted");
+    const isScript = Boolean(node.ext && READABLE_SCRIPT_EXTS.has(node.ext));
+    if (!node.editable && !isScript && node.ext !== ".pdf") row.classList.add("muted");
 
-    const caret = document.createElement("span");
-    caret.className = "tree-caret";
-
-    const icon = document.createElement("span");
-    icon.className = "tree-icon";
-    icon.textContent = fileTreeIcon(node);
-
+    const icon = createTreeIcon(node);
     const name = document.createElement("span");
     name.className = "tree-name";
     name.textContent = node.name;
 
-    row.append(caret, icon, name);
+    row.append(icon, name);
 
     if (node.path === state.rootFile) {
       const badge = document.createElement("span");
@@ -1252,7 +1282,7 @@ function renderWorkspaceTree() {
         showToast(`已预览 ${node.name}`, 1600);
         return;
       }
-      if (node.editable) {
+      if (node.editable || isScript) {
         if (node.ext === ".tex" && !state.projectFiles.some((f) => f.path === node.path)) {
           void switchProject(node.path, state.workspaceDir ?? undefined);
           return;
@@ -1263,20 +1293,10 @@ function renderWorkspaceTree() {
       showToast(`${node.name} 为图片资源，可直接点击 PDF 预览或外部查看`, 2000);
     });
 
-    el.treeContent.appendChild(row);
+    container.appendChild(row);
   };
 
-  if (root.children && root.children.length > 0) {
-    for (const child of root.children) {
-      renderNode(child, 0);
-    }
-  } else {
-    const empty = document.createElement("div");
-    empty.className = "tree-row muted";
-    empty.style.paddingLeft = "10px";
-    empty.textContent = "（目录内暂无 LaTeX 文件）";
-    el.treeContent.appendChild(empty);
-  }
+  renderNode(root, el.treeContent, true);
 }
 
 function populateFileSelect() {

@@ -23,7 +23,7 @@
 
 ## Features
 
-- **Collapsible Workspace File Tree & Folder Opening**: Open an entire LaTeX project folder (either via `open_latex_studio`, the `📂` bar, or workspace auto-discovery). Browse `.tex`, `.bib`, `.cls`/`.sty`, figures, and `.pdf` outputs in the collapsible left sidebar (`📁 目录`), filtering out LaTeX build noise (`.aux`, `.log`, `.synctex.gz`, etc.).
+- **Collapsible Workspace File Tree & Folder Opening**: Open an entire LaTeX project folder (either via `open_latex_studio`, the `📂` bar, or workspace auto-discovery). Browse `.tex`, `.bib`, `.cls`/`.sty`, figures, scripts, and `.pdf` outputs in the collapsible left sidebar (`工作区`), filtering out LaTeX build noise (`.aux`, `.log`, `.synctex.gz`, etc.).
 - **Left Pane — Multi-file `.tex` Source Editor**: Powered by CodeMirror 6 with LaTeX syntax highlighting, line numbers, search, bracket matching, and auto-compile on edit pause or save (`Cmd/Ctrl+S`). Automatically discovers `\subfile`, `\input`, `\include`, and bibliography files from your root `.tex` document.
 - **Right Pane — Live Offline `pdf.js` Preview**: Self-contained single-file MCP App UI (`dist/index.html`, no external network requests) with selectable text layer, HiDPI/Retina canvas rendering, fit-width or manual zoom, and scroll-position preservation across recompiles. If a build fails, the previous valid PDF stays visible while errors appear in the diagnostics drawer.
 - **Quote & Comment Directly into Antigravity Chat**:
