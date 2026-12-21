@@ -7,13 +7,15 @@ import {
 import {
   Decoration,
   EditorView,
+  gutter,
+  GutterMarker,
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
   lineNumbers,
   type DecorationSet,
 } from "@codemirror/view";
-import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, RangeSet, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
 import { bracketMatching } from "@codemirror/language";
@@ -88,6 +90,15 @@ interface CompileResult {
   logTail: string;
 }
 
+interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+type CommentStatus = "draft" | "sent" | "resolved";
+
 interface QuoteRecord {
   id: string;
   source: "tex" | "pdf";
@@ -96,9 +107,12 @@ interface QuoteRecord {
   startLine?: number;
   endLine?: number;
   page?: number;
+  rects?: NormalizedRect[];
   selectedText: string;
   comment?: string;
+  status?: CommentStatus;
   createdAt: number;
+  sentAt?: number;
 }
 
 interface StudioPayload {
@@ -127,6 +141,7 @@ interface PendingSelection {
   startLine?: number;
   endLine?: number;
   page?: number;
+  rects?: NormalizedRect[];
   selectedText: string;
   anchorX: number;
   anchorY: number;
@@ -138,6 +153,7 @@ interface PageSlot {
   canvas: HTMLCanvasElement;
   textLayerDiv: HTMLDivElement;
   hlLayer: HTMLDivElement;
+  commentLayer: HTMLDivElement;
   baseWidth: number;
   baseHeight: number;
   widthPx: number;
@@ -179,6 +195,126 @@ const syncLineField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+// CodeMirror inline comment line highlights & clickable gutter pins
+interface CommentLineSpec {
+  line: number;
+  hasDraft: boolean;
+  commentIds: string[];
+  tooltip: string;
+}
+
+interface CommentDecorationPayload {
+  gutterSpecs: CommentLineSpec[];
+  lineHighlights: Array<{ line: number; hasDraft: boolean }>;
+}
+
+const setCommentLinesEffect = StateEffect.define<CommentDecorationPayload>();
+
+const commentLineDecoField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setCommentLinesEffect)) {
+        const builder = new RangeSetBuilder<Decoration>();
+        const sorted = [...e.value.lineHighlights].sort((a, b) => a.line - b.line);
+        let lastLine = -1;
+        for (const item of sorted) {
+          const lineNum = Math.min(Math.max(1, item.line), tr.state.doc.lines);
+          if (lineNum === lastLine) continue;
+          lastLine = lineNum;
+          const line = tr.state.doc.line(lineNum);
+          const cls = item.hasDraft
+            ? "cm-comment-line cm-comment-draft"
+            : "cm-comment-line cm-comment-sent";
+          builder.add(line.from, line.from, Decoration.line({ class: cls }));
+        }
+        return builder.finish();
+      }
+    }
+    return decos.map(tr.changes);
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const COMMENT_BUBBLE_SVG_DRAFT = `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M2.5 3.2h11a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H6.4l-2.9 2.4v-2.4h-1a1.2 1.2 0 0 1-1.2-1.2V4.4a1.2 1.2 0 0 1 1.2-1.2z"/></svg>`;
+const COMMENT_BUBBLE_SVG_SENT = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.2l-2.7 2.2v-2.2h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/><path d="M5.6 7.4l1.6 1.6 3.2-3.2"/></svg>`;
+
+class CommentGutterMarker extends GutterMarker {
+  constructor(
+    readonly commentIds: string[],
+    readonly hasDraft: boolean,
+    readonly tooltip: string
+  ) {
+    super();
+  }
+
+  eq(other: GutterMarker): boolean {
+    return (
+      other instanceof CommentGutterMarker &&
+      this.hasDraft === other.hasDraft &&
+      this.tooltip === other.tooltip &&
+      this.commentIds.length === other.commentIds.length &&
+      this.commentIds.every((id, idx) => id === other.commentIds[idx])
+    );
+  }
+
+  toDOM(): HTMLElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `cm-comment-pin ${this.hasDraft ? "is-draft" : "is-sent"}`;
+    btn.title = this.tooltip;
+    btn.innerHTML = this.hasDraft ? COMMENT_BUBBLE_SVG_DRAFT : COMMENT_BUBBLE_SVG_SENT;
+    const stop = (e: Event) => {
+      e.stopPropagation();
+    };
+    btn.addEventListener("mousedown", stop);
+    btn.addEventListener("mouseup", stop);
+    btn.addEventListener("dblclick", stop);
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const rect = btn.getBoundingClientRect();
+      openCommentCard(this.commentIds, rect.right + 8, rect.top + rect.height / 2);
+    });
+    return btn;
+  }
+}
+
+const commentGutterField = StateField.define<RangeSet<GutterMarker>>({
+  create() {
+    return RangeSet.empty;
+  },
+  update(markers, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setCommentLinesEffect)) {
+        const builder = new RangeSetBuilder<GutterMarker>();
+        const sorted = [...e.value.gutterSpecs].sort((a, b) => a.line - b.line);
+        let lastLine = -1;
+        for (const spec of sorted) {
+          const lineNum = Math.min(Math.max(1, spec.line), tr.state.doc.lines);
+          if (lineNum === lastLine) continue;
+          lastLine = lineNum;
+          const line = tr.state.doc.line(lineNum);
+          builder.add(
+            line.from,
+            line.from,
+            new CommentGutterMarker(spec.commentIds, spec.hasDraft, spec.tooltip)
+          );
+        }
+        return builder.finish();
+      }
+    }
+    return markers.map(tr.changes);
+  },
+});
+
+const commentGutterExtension = gutter({
+  class: "cm-comment-gutter",
+  markers: (view) => view.state.field(commentGutterField),
+});
+
 // DOM references
 const el = {
   btnToggleTree: document.getElementById("btn-toggle-tree") as HTMLButtonElement,
@@ -193,6 +329,8 @@ const el = {
   compileLabel: document.getElementById("compile-label") as HTMLSpanElement,
   chkAutocompile: document.getElementById("chk-autocompile") as HTMLInputElement,
   btnDiagBadge: document.getElementById("btn-diag-badge") as HTMLButtonElement,
+  btnCommentsBadge: document.getElementById("btn-comments-badge") as HTMLButtonElement,
+  commentsBadgeCount: document.getElementById("comments-badge-count") as HTMLSpanElement,
   btnLang: document.getElementById("btn-lang") as HTMLButtonElement,
   btnShortcuts: document.getElementById("btn-shortcuts") as HTMLButtonElement,
   shortcutsPopover: document.getElementById("shortcuts-popover") as HTMLDivElement,
@@ -218,6 +356,14 @@ const el = {
   btnDiagClose: document.getElementById("btn-diag-close") as HTMLButtonElement,
   diagList: document.getElementById("diag-list") as HTMLDivElement,
   diagLog: document.getElementById("diag-log") as HTMLPreElement,
+
+  commentsDrawer: document.getElementById("comments-drawer") as HTMLDivElement,
+  commentsDrawerTitle: document.getElementById("comments-drawer-title") as HTMLSpanElement,
+  btnDrawerSendDrafts: document.getElementById("btn-drawer-send-drafts") as HTMLButtonElement,
+  btnDrawerClearSent: document.getElementById("btn-drawer-clear-sent") as HTMLButtonElement,
+  btnDrawerClearAll: document.getElementById("btn-drawer-clear-all") as HTMLButtonElement,
+  btnCommentsClose: document.getElementById("btn-comments-close") as HTMLButtonElement,
+  commentsDrawerList: document.getElementById("comments-drawer-list") as HTMLDivElement,
 
   workspace: document.getElementById("workspace") as HTMLElement,
   treeCollapsedRail: document.getElementById("tree-collapsed-rail") as HTMLButtonElement,
@@ -255,7 +401,6 @@ const el = {
 
   popover: document.getElementById("selection-popover") as HTMLDivElement,
   popoverLoc: document.getElementById("popover-loc") as HTMLSpanElement,
-  btnPopQuote: document.getElementById("btn-pop-quote") as HTMLButtonElement,
   btnPopComment: document.getElementById("btn-pop-comment") as HTMLButtonElement,
   btnPopJump: document.getElementById("btn-pop-jump") as HTMLButtonElement,
   btnPopClose: document.getElementById("btn-pop-close") as HTMLButtonElement,
@@ -264,6 +409,24 @@ const el = {
   popoverTextarea: document.getElementById("popover-textarea") as HTMLTextAreaElement,
   btnPopAttachComment: document.getElementById("btn-pop-attach-comment") as HTMLButtonElement,
   btnPopSendComment: document.getElementById("btn-pop-send-comment") as HTMLButtonElement,
+
+  commentCard: document.getElementById("comment-card-popover") as HTMLDivElement,
+  commentCardStatus: document.getElementById("comment-card-status") as HTMLSpanElement,
+  commentCardLoc: document.getElementById("comment-card-loc") as HTMLSpanElement,
+  commentCardNav: document.getElementById("comment-card-nav") as HTMLDivElement,
+  btnCardPrev: document.getElementById("btn-card-prev") as HTMLButtonElement,
+  commentCardIndex: document.getElementById("comment-card-index") as HTMLSpanElement,
+  btnCardNext: document.getElementById("btn-card-next") as HTMLButtonElement,
+  btnCardClose: document.getElementById("btn-card-close") as HTMLButtonElement,
+  commentCardExcerpt: document.getElementById("comment-card-excerpt") as HTMLDivElement,
+  commentCardBody: document.getElementById("comment-card-body") as HTMLDivElement,
+  commentCardEditor: document.getElementById("comment-card-editor") as HTMLTextAreaElement,
+  btnCardJump: document.getElementById("btn-card-jump") as HTMLButtonElement,
+  btnCardEdit: document.getElementById("btn-card-edit") as HTMLButtonElement,
+  btnCardCancelEdit: document.getElementById("btn-card-cancel-edit") as HTMLButtonElement,
+  btnCardSaveEdit: document.getElementById("btn-card-save-edit") as HTMLButtonElement,
+  btnCardResolve: document.getElementById("btn-card-resolve") as HTMLButtonElement,
+  btnCardSend: document.getElementById("btn-card-send") as HTMLButtonElement,
 
   toast: document.getElementById("toast") as HTMLDivElement,
 };
@@ -309,6 +472,10 @@ const state = {
   quotes: [] as QuoteRecord[],
   pendingSelection: null as PendingSelection | null,
   selectionToken: 0,
+  activeCardCommentIds: [] as string[],
+  activeCardIndex: 0,
+  activeCardEditing: false,
+  activeCardAnchor: null as { x: number; y: number } | null,
 
   // PDF viewer bounded state
   pdfDoc: null as pdfjsLib.PDFDocumentProxy | null,
@@ -535,7 +702,10 @@ function applyI18n() {
   if (state.lastCompile) {
     renderDiagnostics(state.lastCompile, false);
   }
-  renderQuotesTray();
+  syncAllCommentViews();
+  if (!el.commentCard.classList.contains("hidden")) {
+    renderActiveCommentCard();
+  }
   populateFileSelect();
   if (state.treeViewMode === "document" && state.workspaceTree) {
     renderWorkspaceTree();
@@ -581,6 +751,7 @@ function initEditor(initialText = "") {
     state: EditorState.create({
       doc: initialText,
       extensions: [
+        commentGutterExtension,
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightActiveLine(),
@@ -591,6 +762,8 @@ function initEditor(initialText = "") {
         latexStreamLanguage,
         latexHighlightStyle,
         syncLineField,
+        commentLineDecoField,
+        commentGutterField,
         customKeys,
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.domEventHandlers({
@@ -690,6 +863,7 @@ async function openEditorFile(
   state.activeFileMtimeMs = data.mtimeMs;
   setEditorDoc(data.content, preserveScroll);
   setDirty(false);
+  syncEditorCommentMarkers();
 
   // Ensure dropdown reflects active file (even if outside initial projectFiles)
   if (!Array.from(el.fileSelect.options).some((o) => o.value === data.path)) {
@@ -952,6 +1126,7 @@ function commitPdfZoomRender() {
     }
   }
 
+  renderPdfCommentPins();
   if (!state.pageObserver) {
     attachPageObserver(state.pdfDoc);
   }
@@ -1418,12 +1593,17 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
     hlLayer.className = "synctex-highlight-layer";
     wrapper.appendChild(hlLayer);
 
+    const commentLayer = document.createElement("div");
+    commentLayer.className = "comment-annotation-layer";
+    wrapper.appendChild(commentLayer);
+
     slots.push({
       pageNum: p,
       wrapper,
       canvas,
       textLayerDiv,
       hlLayer,
+      commentLayer,
       baseWidth: baseVp.width,
       baseHeight: baseVp.height,
       widthPx: defaultW,
@@ -1449,6 +1629,7 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
   }
 
   attachPageObserver(doc);
+  renderPdfCommentPins();
   updateCurrentPageIndicator();
 }
 
@@ -1700,7 +1881,60 @@ async function resolveReverseSync(page: number, pdfX: number, pdfY: number) {
   return null;
 }
 
-// ================= SELECTION POPOVER, QUOTES & COMMENTS =================
+// ================= SELECTION POPOVER & CODEX INLINE COMMENTS =================
+
+function getCommentStatus(c: QuoteRecord): "draft" | "sent" {
+  return c.status === "sent" ? "sent" : "draft";
+}
+
+function normalizeLoadedComments(raw: QuoteRecord[]): QuoteRecord[] {
+  return raw
+    .filter((r) => r.status !== "resolved")
+    .map((r) => ({
+      ...r,
+      status: r.status === "sent" ? "sent" : "draft",
+    }));
+}
+
+function captureNormalizedSelectionRects(range: Range, wrapper: HTMLDivElement): NormalizedRect[] {
+  const wrapRect = wrapper.getBoundingClientRect();
+  if (wrapRect.width <= 1 || wrapRect.height <= 1) return [];
+  const rawRects: NormalizedRect[] = [];
+  for (const r of Array.from(range.getClientRects())) {
+    if (r.width < 1 || r.height < 1) continue;
+    const interLeft = Math.max(r.left, wrapRect.left);
+    const interTop = Math.max(r.top, wrapRect.top);
+    const interRight = Math.min(r.right, wrapRect.right);
+    const interBottom = Math.min(r.bottom, wrapRect.bottom);
+    if (interRight - interLeft < 1 || interBottom - interTop < 1) continue;
+    rawRects.push({
+      x: (interLeft - wrapRect.left) / wrapRect.width,
+      y: (interTop - wrapRect.top) / wrapRect.height,
+      w: (interRight - interLeft) / wrapRect.width,
+      h: (interBottom - interTop) / wrapRect.height,
+    });
+  }
+  if (rawRects.length === 0) return [];
+  rawRects.sort((a, b) => (Math.abs(a.y - b.y) < 0.008 ? a.x - b.x : a.y - b.y));
+  const merged: NormalizedRect[] = [rawRects[0]];
+  for (let i = 1; i < rawRects.length; i++) {
+    const cur = rawRects[i];
+    const prev = merged[merged.length - 1];
+    const prevCy = prev.y + prev.h / 2;
+    const curCy = cur.y + cur.h / 2;
+    if (Math.abs(curCy - prevCy) < 0.008 && cur.x <= prev.x + prev.w + 0.015) {
+      const right = Math.max(prev.x + prev.w, cur.x + cur.w);
+      const bottom = Math.max(prev.y + prev.h, cur.y + cur.h);
+      prev.x = Math.min(prev.x, cur.x);
+      prev.y = Math.min(prev.y, cur.y);
+      prev.w = right - prev.x;
+      prev.h = bottom - prev.y;
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
 
 function hidePopover() {
   el.popover.classList.add("hidden");
@@ -1709,17 +1943,46 @@ function hidePopover() {
   state.pendingSelection = null;
 }
 
-function positionPopover(x: number, y: number) {
-  el.popover.classList.remove("hidden");
-  const pw = el.popover.offsetWidth || 280;
-  const ph = el.popover.offsetHeight || 42;
+function closeCommentCard() {
+  el.commentCard.classList.add("hidden");
+  el.commentCardEditor.classList.add("hidden");
+  el.commentCardBody.classList.remove("hidden");
+  state.activeCardCommentIds = [];
+  state.activeCardIndex = 0;
+  state.activeCardEditing = false;
+  state.activeCardAnchor = null;
+  updateActivePdfPinClasses();
+}
+
+function positionFixedElement(target: HTMLElement, x: number, y: number) {
+  target.classList.remove("hidden");
+  const pw = target.offsetWidth || 300;
+  const ph = target.offsetHeight || 48;
   const left = Math.max(8, Math.min(window.innerWidth - pw - 8, x - pw / 2));
   let top = y - ph - 10;
   if (top < 48) {
     top = Math.min(window.innerHeight - ph - 8, y + 18);
   }
-  el.popover.style.left = `${left}px`;
-  el.popover.style.top = `${top}px`;
+  target.style.left = `${left}px`;
+  target.style.top = `${top}px`;
+}
+
+function positionPopover(x: number, y: number) {
+  positionFixedElement(el.popover, x, y);
+}
+
+function positionCommentCard(x: number, y: number) {
+  el.commentCard.classList.remove("hidden");
+  const pw = el.commentCard.offsetWidth || 340;
+  const ph = el.commentCard.offsetHeight || 180;
+  let left = x - pw - 10;
+  if (left < 8) {
+    left = Math.min(window.innerWidth - pw - 8, x + 12);
+  }
+  left = Math.max(8, Math.min(window.innerWidth - pw - 8, left));
+  const top = Math.max(48, Math.min(window.innerHeight - ph - 8, y - ph / 2));
+  el.commentCard.style.left = `${left}px`;
+  el.commentCard.style.top = `${top}px`;
 }
 
 function formatSelectionLoc(sel: PendingSelection): string {
@@ -1736,14 +1999,27 @@ function formatSelectionLoc(sel: PendingSelection): string {
   return `${srcPart}PDF p.${sel.page ?? "?"}`;
 }
 
+function formatCommentLoc(c: QuoteRecord): string {
+  const lineStr =
+    c.startLine && c.endLine && c.endLine !== c.startLine
+      ? `:L${c.startLine}-${c.endLine}`
+      : c.startLine
+      ? `:L${c.startLine}`
+      : "";
+  if (c.source === "pdf" || c.page) {
+    const srcPart = lineStr ? `${c.relFile}${lineStr} · ` : `${c.relFile} · `;
+    return `${srcPart}p.${c.page ?? "?"}`;
+  }
+  return `${c.relFile}${lineStr}`;
+}
+
 function showSelectionPopover(sel: PendingSelection, openCommentImmediately = false) {
+  closeCommentCard();
   state.pendingSelection = sel;
   el.popoverLoc.textContent = formatSelectionLoc(sel);
   el.btnPopJump.textContent = sel.source === "tex" ? t("popover.jumpToPdf") : t("popover.jumpToTex");
-  el.btnPopQuote.classList.toggle("hidden", !state.canUpdateContext);
-  el.btnPopAttachComment.classList.toggle("hidden", !state.canUpdateContext);
   el.btnPopSendComment.classList.toggle("hidden", !state.canSendMessage);
-  el.btnPopComment.classList.toggle("hidden", !state.canUpdateContext && !state.canSendMessage);
+  el.btnPopAttachComment.classList.remove("hidden");
 
   const preview =
     sel.selectedText.length > 180 ? sel.selectedText.slice(0, 180) + "…" : sel.selectedText;
@@ -1761,7 +2037,7 @@ function showSelectionPopover(sel: PendingSelection, openCommentImmediately = fa
 }
 
 function formatQuoteLabel(q: QuoteRecord): string {
-  const prefix = q.comment ? t("quotes.tagComment") : t("quotes.tagQuote");
+  const prefix = t("quotes.tagComment");
   const lineStr =
     q.startLine && q.endLine && q.endLine !== q.startLine
       ? `:L${q.startLine}-${q.endLine}`
@@ -1786,11 +2062,7 @@ function formatQuoteForModel(q: QuoteRecord): string {
       ? `L${q.startLine}`
       : t("quotes.unmappedLine");
 
-  lines.push(
-    t("quotes.modelHeader", {
-      kind: q.comment ? t("quotes.tagComment") : t("quotes.tagQuote"),
-    })
-  );
+  lines.push(t("quotes.modelHeader", { kind: t("quotes.tagComment") }));
   lines.push(t("quotes.modelOrigin", { origin }));
   lines.push(t("quotes.modelFile", { file: q.file, lineRange }));
   lines.push(t("quotes.modelSelection"));
@@ -1803,55 +2075,190 @@ function formatQuoteForModel(q: QuoteRecord): string {
   return lines.join("\n");
 }
 
-async function syncQuotesToHostAndServer() {
-  renderQuotesTray();
-  if (state.canUpdateContext) {
-    try {
-      await app.updateModelContext({
-        content: state.quotes.map((q) => ({
-          type: "text" as const,
-          text: formatQuoteForModel(q),
-          _meta: {
-            "com.google.antigravity/ui": {
-              label: formatQuoteLabel(q),
-            },
-          },
-        })),
-      });
-    } catch (err) {
-      showToast(
-        t("toast.updateContextFailed", { err: err instanceof Error ? err.message : String(err) })
-      );
-    }
-  }
-  if (state.rootFile) {
-    try {
-      await callTool("app_save_quotes", {
-        root_file: state.rootFile,
-        quotes: state.quotes,
-      });
-    } catch {
-      // non-fatal
-    }
+async function clearHostModelContext() {
+  if (!state.canUpdateContext) return;
+  try {
+    await app.updateModelContext({ content: [] });
+  } catch {
+    // non-fatal
   }
 }
 
-function renderQuotesTray() {
-  if (state.quotes.length === 0) {
+async function persistComments() {
+  if (!state.rootFile) return;
+  try {
+    await callTool("app_save_quotes", {
+      root_file: state.rootFile,
+      quotes: state.quotes,
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+function updateActivePdfPinClasses() {
+  const activeSet = new Set(state.activeCardCommentIds);
+  for (const pin of Array.from(el.pdfPages.querySelectorAll(".pdf-comment-pin")) as HTMLElement[]) {
+    const cid = pin.dataset.commentId || "";
+    pin.classList.toggle("is-active", activeSet.has(cid));
+  }
+  for (const rect of Array.from(el.pdfPages.querySelectorAll(".pdf-comment-rect")) as HTMLElement[]) {
+    const cid = rect.dataset.commentId || "";
+    rect.classList.toggle("is-active", activeSet.has(cid));
+  }
+}
+
+function renderPdfCommentPins() {
+  if (state.pageSlots.length === 0) return;
+  const byPage = new Map<number, QuoteRecord[]>();
+  for (const c of state.quotes) {
+    if (c.status === "resolved" || !c.page) continue;
+    const list = byPage.get(c.page) ?? [];
+    list.push(c);
+    byPage.set(c.page, list);
+  }
+
+  for (const slot of state.pageSlots) {
+    slot.commentLayer.replaceChildren();
+    const list = byPage.get(slot.pageNum);
+    if (!list || list.length === 0) continue;
+
+    list.sort((a, b) => (a.rects?.[0]?.y ?? 0) - (b.rects?.[0]?.y ?? 0));
+    const minSpacingPct = (26 / Math.max(240, slot.heightPx)) * 100;
+    let lastPinTopPct = -Infinity;
+    const frag = document.createDocumentFragment();
+
+    for (const c of list) {
+      const status = getCommentStatus(c);
+      const isDraft = status === "draft";
+      const rects = c.rects && c.rects.length > 0 ? c.rects : [];
+      for (const r of rects) {
+        const div = document.createElement("div");
+        div.className = `pdf-comment-rect ${isDraft ? "is-draft" : "is-sent"}`;
+        div.dataset.commentId = c.id;
+        div.style.left = `${(r.x * 100).toFixed(3)}%`;
+        div.style.top = `${(r.y * 100).toFixed(3)}%`;
+        div.style.width = `${(r.w * 100).toFixed(3)}%`;
+        div.style.height = `${(r.h * 100).toFixed(3)}%`;
+        frag.appendChild(div);
+      }
+
+      const rawTopPct = rects.length > 0 ? rects[0].y * 100 : 6;
+      const topPct = Math.max(1.5, Math.min(93, Math.max(rawTopPct, lastPinTopPct + minSpacingPct)));
+      lastPinTopPct = topPct;
+
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = `pdf-comment-pin ${isDraft ? "is-draft" : "is-sent"}`;
+      pin.dataset.commentId = c.id;
+      pin.style.top = `${topPct.toFixed(3)}%`;
+      const commentPreview = (c.comment || c.selectedText).replace(/\s+/g, " ").slice(0, 120);
+      pin.title = isDraft
+        ? t("commentCard.pinTooltipDraft", { comment: commentPreview })
+        : t("commentCard.pinTooltipSent", { comment: commentPreview });
+      pin.innerHTML = isDraft ? COMMENT_BUBBLE_SVG_DRAFT : COMMENT_BUBBLE_SVG_SENT;
+
+      const stop = (e: Event) => e.stopPropagation();
+      pin.addEventListener("mousedown", stop);
+      pin.addEventListener("mouseup", stop);
+      pin.addEventListener("dblclick", stop);
+      pin.addEventListener("mouseenter", () => {
+        for (const rEl of Array.from(
+          slot.commentLayer.querySelectorAll(`.pdf-comment-rect[data-comment-id="${c.id}"]`)
+        )) {
+          rEl.classList.add("is-hovered");
+        }
+      });
+      pin.addEventListener("mouseleave", () => {
+        for (const rEl of Array.from(
+          slot.commentLayer.querySelectorAll(`.pdf-comment-rect[data-comment-id="${c.id}"]`)
+        )) {
+          rEl.classList.remove("is-hovered");
+        }
+      });
+      pin.addEventListener("click", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const pinRect = pin.getBoundingClientRect();
+        openCommentCard([c.id], pinRect.left, pinRect.top + pinRect.height / 2);
+      });
+      frag.appendChild(pin);
+    }
+
+    slot.commentLayer.appendChild(frag);
+  }
+  updateActivePdfPinClasses();
+}
+
+function syncEditorCommentMarkers() {
+  if (!editorView) return;
+  if (!state.activeFile) {
+    editorView.dispatch({
+      effects: setCommentLinesEffect.of({ gutterSpecs: [], lineHighlights: [] }),
+    });
+    return;
+  }
+
+  const gutterMap = new Map<number, { hasDraft: boolean; commentIds: string[]; previews: string[] }>();
+  const lineMap = new Map<number, boolean>();
+
+  for (const c of state.quotes) {
+    if (c.status === "resolved") continue;
+    if (c.file !== state.activeFile || !c.startLine) continue;
+    const isDraft = getCommentStatus(c) === "draft";
+    const start = Math.max(1, c.startLine);
+    const end = Math.max(start, c.endLine ?? start);
+
+    const gEntry = gutterMap.get(start) ?? { hasDraft: false, commentIds: [], previews: [] };
+    gEntry.hasDraft = gEntry.hasDraft || isDraft;
+    gEntry.commentIds.push(c.id);
+    const snippet = (c.comment || c.selectedText).replace(/\s+/g, " ").slice(0, 80);
+    gEntry.previews.push(
+      isDraft
+        ? t("commentCard.pinTooltipDraft", { comment: snippet })
+        : t("commentCard.pinTooltipSent", { comment: snippet })
+    );
+    gutterMap.set(start, gEntry);
+
+    for (let ln = start; ln <= end; ln++) {
+      lineMap.set(ln, Boolean(lineMap.get(ln)) || isDraft);
+    }
+  }
+
+  const gutterSpecs: CommentLineSpec[] = Array.from(gutterMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([line, v]) => ({
+      line,
+      hasDraft: v.hasDraft,
+      commentIds: v.commentIds,
+      tooltip: v.previews.join("\n"),
+    }));
+
+  const lineHighlights = Array.from(lineMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([line, hasDraft]) => ({ line, hasDraft }));
+
+  editorView.dispatch({
+    effects: setCommentLinesEffect.of({ gutterSpecs, lineHighlights }),
+  });
+}
+
+function renderDraftTray() {
+  const drafts = state.quotes.filter((q) => getCommentStatus(q) === "draft");
+  if (drafts.length === 0) {
     el.quotesTray.classList.add("hidden");
     return;
   }
   el.quotesTray.classList.remove("hidden");
-  el.quotesCount.textContent = t("quotes.count", { count: state.quotes.length });
+  el.quotesCount.textContent = t("comments.draftCount", { count: drafts.length });
+  el.btnSendAllQuotes.textContent = t("comments.sendAllDrafts", { count: drafts.length });
   el.btnSendAllQuotes.classList.toggle("hidden", !state.canSendMessage);
 
   const frag = document.createDocumentFragment();
-  for (const q of state.quotes) {
+  for (const q of drafts) {
     const chip = document.createElement("div");
     chip.className = "quote-chip";
-    chip.title = `${formatQuoteLabel(q)}\n${
-      q.comment ? `${t("quotes.chipPrefixComment")}: ${q.comment}\n` : ""
-    }${q.selectedText}`;
+    chip.title = `${formatCommentLoc(q)}\n${q.comment ?? ""}\n${q.selectedText}`;
 
     const tag = document.createElement("span");
     tag.className = "quote-chip-tag";
@@ -1864,15 +2271,14 @@ function renderQuotesTray() {
     const rm = document.createElement("button");
     rm.className = "quote-chip-rm";
     rm.textContent = "×";
-    rm.title = t("quotes.removeTitle");
+    rm.title = t("commentCard.delete");
     rm.addEventListener("click", (e) => {
       e.stopPropagation();
-      state.quotes = state.quotes.filter((item) => item.id !== q.id);
-      void syncQuotesToHostAndServer();
+      void removeComment(q.id, false);
     });
 
     chip.addEventListener("click", () => {
-      if (q.file) void openEditorFile(q.file, q.startLine ?? 1);
+      void jumpToComment(q);
     });
 
     chip.append(tag, text, rm);
@@ -1881,7 +2287,258 @@ function renderQuotesTray() {
   el.quotesChips.replaceChildren(frag);
 }
 
-async function addSelectionAsQuote(comment?: string) {
+function renderCommentsBadgeAndDrawer() {
+  const active = state.quotes.filter((q) => q.status !== "resolved");
+  const drafts = active.filter((q) => getCommentStatus(q) === "draft");
+  const sent = active.filter((q) => getCommentStatus(q) === "sent");
+
+  el.commentsBadgeCount.textContent = String(active.length);
+  el.commentsBadgeCount.classList.toggle("hidden", active.length === 0);
+  el.btnCommentsBadge.classList.toggle("has-drafts", drafts.length > 0);
+
+  el.commentsDrawerTitle.textContent = t("comments.drawerTitle", {
+    draft: drafts.length,
+    sent: sent.length,
+  });
+  el.btnDrawerSendDrafts.textContent = t("comments.sendAllDrafts", { count: drafts.length });
+  el.btnDrawerSendDrafts.classList.toggle("hidden", drafts.length === 0 || !state.canSendMessage);
+  el.btnDrawerClearSent.classList.toggle("hidden", sent.length === 0);
+  el.btnDrawerClearAll.classList.toggle("hidden", active.length === 0);
+
+  if (active.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "comments-drawer-empty";
+    empty.textContent = t("comments.empty");
+    el.commentsDrawerList.replaceChildren(empty);
+    return;
+  }
+
+  const ordered = [...drafts, ...sent];
+  const frag = document.createDocumentFragment();
+  for (const c of ordered) {
+    const isDraft = getCommentStatus(c) === "draft";
+    const row = document.createElement("div");
+    row.className = `comment-drawer-row ${isDraft ? "is-draft" : "is-sent"}`;
+
+    const main = document.createElement("div");
+    main.className = "comment-drawer-main";
+
+    const meta = document.createElement("div");
+    meta.className = "comment-drawer-meta";
+
+    const pill = document.createElement("span");
+    pill.className = `comment-status-pill ${isDraft ? "draft" : "sent"}`;
+    pill.textContent = isDraft ? t("comments.statusDraft") : t("comments.statusSent");
+
+    const loc = document.createElement("span");
+    loc.className = "comment-drawer-loc";
+    loc.textContent = formatCommentLoc(c);
+    meta.append(pill, loc);
+
+    const text = document.createElement("div");
+    text.className = "comment-drawer-text";
+    text.textContent = (c.comment || c.selectedText).replace(/\s+/g, " ");
+
+    main.append(meta, text);
+
+    const btns = document.createElement("div");
+    btns.className = "comment-drawer-btns";
+
+    if (isDraft && state.canSendMessage) {
+      const sendBtn = document.createElement("button");
+      sendBtn.type = "button";
+      sendBtn.className = "pop-btn primary";
+      sendBtn.textContent = t("commentCard.send");
+      sendBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void sendExistingComment(c.id);
+      });
+      btns.appendChild(sendBtn);
+    }
+
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "pop-btn subtle";
+    resolveBtn.textContent = isDraft ? "×" : "✓";
+    resolveBtn.title = isDraft ? t("commentCard.delete") : t("commentCard.resolve");
+    resolveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void removeComment(c.id, true);
+    });
+    btns.appendChild(resolveBtn);
+
+    row.addEventListener("click", () => {
+      void jumpToComment(c);
+    });
+
+    row.append(main, btns);
+    frag.appendChild(row);
+  }
+  el.commentsDrawerList.replaceChildren(frag);
+}
+
+function syncAllCommentViews() {
+  renderDraftTray();
+  renderCommentsBadgeAndDrawer();
+  renderPdfCommentPins();
+  syncEditorCommentMarkers();
+}
+
+function getActiveCardComment(): QuoteRecord | null {
+  const id = state.activeCardCommentIds[state.activeCardIndex];
+  if (!id) return null;
+  return state.quotes.find((q) => q.id === id) ?? null;
+}
+
+function renderActiveCommentCard() {
+  const c = getActiveCardComment();
+  if (!c) {
+    closeCommentCard();
+    return;
+  }
+  const isDraft = getCommentStatus(c) === "draft";
+  el.commentCardStatus.textContent = isDraft ? t("comments.statusDraft") : t("comments.statusSent");
+  el.commentCardStatus.className = `comment-status-pill ${isDraft ? "draft" : "sent"}`;
+  el.commentCardLoc.textContent = formatCommentLoc(c);
+
+  const showNav = state.activeCardCommentIds.length > 1;
+  el.commentCardNav.classList.toggle("hidden", !showNav);
+  if (showNav) {
+    el.commentCardIndex.textContent = `${state.activeCardIndex + 1}/${state.activeCardCommentIds.length}`;
+  }
+
+  const preview =
+    c.selectedText.length > 220 ? c.selectedText.slice(0, 220) + "…" : c.selectedText;
+  el.commentCardExcerpt.textContent = preview;
+  el.commentCardBody.textContent = c.comment || "";
+  el.commentCardBody.classList.toggle("hidden", state.activeCardEditing);
+  el.commentCardEditor.classList.toggle("hidden", !state.activeCardEditing);
+  if (state.activeCardEditing) {
+    el.commentCardEditor.value = c.comment || "";
+  }
+
+  el.btnCardJump.textContent = c.source === "tex" ? t("popover.jumpToPdf") : t("popover.jumpToTex");
+  el.btnCardEdit.classList.toggle("hidden", state.activeCardEditing);
+  el.btnCardCancelEdit.classList.toggle("hidden", !state.activeCardEditing);
+  el.btnCardSaveEdit.classList.toggle("hidden", !state.activeCardEditing);
+  el.btnCardResolve.textContent = isDraft ? t("commentCard.delete") : t("commentCard.resolve");
+  el.btnCardSend.textContent = isDraft ? t("commentCard.send") : t("commentCard.resend");
+  el.btnCardSend.classList.toggle("hidden", !state.canSendMessage || state.activeCardEditing);
+
+  if (state.activeCardAnchor) {
+    positionCommentCard(state.activeCardAnchor.x, state.activeCardAnchor.y);
+  }
+  updateActivePdfPinClasses();
+}
+
+function openCommentCard(commentIds: string[], anchorX: number, anchorY: number) {
+  const valid = commentIds.filter((id) => state.quotes.some((q) => q.id === id));
+  if (valid.length === 0) return;
+  hidePopover();
+  state.activeCardCommentIds = valid;
+  state.activeCardIndex = 0;
+  state.activeCardEditing = false;
+  state.activeCardAnchor = { x: anchorX, y: anchorY };
+  renderActiveCommentCard();
+}
+
+async function scrollPdfToComment(c: QuoteRecord) {
+  if (!c.page) {
+    if (c.file && c.startLine) {
+      await openEditorFile(c.file, c.startLine);
+      await runForwardSync(c.startLine);
+    }
+    return;
+  }
+  const slot = state.pageSlots[c.page - 1];
+  if (!slot) return;
+  const firstY = c.rects?.[0]?.y ?? 0;
+  const targetTop = slot.topPx + Math.max(0, firstY * slot.heightPx - 120);
+  el.pdfScroll.scrollTo({ top: targetTop, behavior: "smooth" });
+  if (pageNeedsRender(slot, state.currentScale)) {
+    enqueuePageRender(c.page, true);
+    void pumpPdfRenderQueue();
+  }
+  for (const rEl of Array.from(
+    slot.commentLayer.querySelectorAll(`[data-comment-id="${c.id}"]`)
+  )) {
+    rEl.classList.add("is-hovered");
+    window.setTimeout(() => rEl.classList.remove("is-hovered"), 2000);
+  }
+}
+
+async function jumpToComment(c: QuoteRecord) {
+  if (c.file) {
+    await openEditorFile(c.file, c.startLine ?? 1);
+  }
+  await scrollPdfToComment(c);
+}
+
+async function removeComment(id: string, showToastMsg = true) {
+  const target = state.quotes.find((q) => q.id === id);
+  if (!target) return;
+  const wasDraft = getCommentStatus(target) === "draft";
+  state.quotes = state.quotes.filter((q) => q.id !== id);
+
+  if (state.activeCardCommentIds.includes(id)) {
+    state.activeCardCommentIds = state.activeCardCommentIds.filter((cid) => cid !== id);
+    if (state.activeCardCommentIds.length === 0) {
+      closeCommentCard();
+    } else {
+      state.activeCardIndex = Math.min(state.activeCardIndex, state.activeCardCommentIds.length - 1);
+      renderActiveCommentCard();
+    }
+  }
+
+  syncAllCommentViews();
+  await persistComments();
+  if (showToastMsg) {
+    showToast(wasDraft ? t("commentCard.deletedToast") : t("commentCard.resolvedToast"));
+  }
+}
+
+async function enrichTexCommentWithPdfRects(record: QuoteRecord) {
+  if (!state.pdfPath || !state.synctexExists || !record.startLine || !record.file) return;
+  try {
+    const res = await callTool<{
+      ok: boolean;
+      page?: number;
+      boxes?: Array<{ page: number; h: number; v: number; w: number; height: number }>;
+    }>("app_synctex_forward", {
+      pdf_path: state.pdfPath,
+      tex_file: record.file,
+      line: record.startLine,
+      column: 1,
+    });
+    if (!res.ok || !res.page || !res.boxes?.length) return;
+    const slot = state.pageSlots[res.page - 1];
+    const baseW = slot?.baseWidth || state.pdfBasePageWidth;
+    const baseH = slot?.baseHeight || state.pdfBasePageHeight;
+    if (baseW <= 0 || baseH <= 0) return;
+
+    const rects: NormalizedRect[] = res.boxes
+      .filter((b) => b.page === res.page)
+      .slice(0, 6)
+      .map((b) => ({
+        x: Math.max(0, Math.min(1, b.h / baseW)),
+        y: Math.max(0, Math.min(1, (b.v - b.height) / baseH)),
+        w: Math.max(0.02, Math.min(1, b.w / baseW)),
+        h: Math.max(0.012, Math.min(1, b.height / baseH)),
+      }));
+
+    const live = state.quotes.find((q) => q.id === record.id);
+    if (!live) return;
+    live.page = res.page;
+    live.rects = rects;
+    renderPdfCommentPins();
+    renderCommentsBadgeAndDrawer();
+    await persistComments();
+  } catch {
+    // non-fatal background enrichment
+  }
+}
+
+async function saveSelectionAsDraft(comment: string) {
   const sel = state.pendingSelection;
   if (!sel) return;
   const record: QuoteRecord = {
@@ -1892,39 +2549,104 @@ async function addSelectionAsQuote(comment?: string) {
     startLine: sel.startLine,
     endLine: sel.endLine,
     page: sel.page,
+    rects: sel.rects,
     selectedText: sel.selectedText,
-    comment: comment?.trim() || undefined,
+    comment: comment.trim() || t("popover.defaultAttachComment"),
+    status: "draft",
     createdAt: Date.now(),
   };
   state.quotes.push(record);
   hidePopover();
-  await syncQuotesToHostAndServer();
-  showToast(comment ? t("popover.attachedCommentToast") : t("popover.attachedQuoteToast"));
+  syncAllCommentViews();
+  await persistComments();
+  if (record.source === "tex") {
+    void enrichTexCommentWithPdfRects(record);
+  }
+  showToast(t("popover.savedDraftToast"));
 }
 
-async function sendCommentNow(comment: string) {
+async function sendSelectionCommentNow(comment: string) {
   const sel = state.pendingSelection;
   if (!sel || !state.canSendMessage) return;
   const record: QuoteRecord = {
-    id: `${Date.now()}`,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     source: sel.source,
     file: sel.file,
     relFile: sel.relFile,
     startLine: sel.startLine,
     endLine: sel.endLine,
     page: sel.page,
+    rects: sel.rects,
     selectedText: sel.selectedText,
     comment: comment.trim() || t("popover.defaultComment"),
+    status: "sent",
     createdAt: Date.now(),
+    sentAt: Date.now(),
   };
   const messageText = formatQuoteForModel(record);
-  hidePopover();
   try {
     await app.sendMessage({
       role: "user",
       content: [{ type: "text", text: messageText }],
     });
-    showToast(t("popover.sentToast"));
+    state.quotes.push(record);
+    hidePopover();
+    await clearHostModelContext();
+    syncAllCommentViews();
+    await persistComments();
+    if (record.source === "tex") {
+      void enrichTexCommentWithPdfRects(record);
+    }
+    showToast(t("popover.sentPinnedToast"));
+  } catch (err) {
+    showToast(t("toast.sendFailed", { err: err instanceof Error ? err.message : String(err) }), 3000);
+  }
+}
+
+async function sendExistingComment(id: string) {
+  if (!state.canSendMessage) return;
+  const c = state.quotes.find((q) => q.id === id);
+  if (!c) return;
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: formatQuoteForModel(c) }],
+    });
+    c.status = "sent";
+    c.sentAt = Date.now();
+    await clearHostModelContext();
+    syncAllCommentViews();
+    if (state.activeCardCommentIds.includes(c.id)) {
+      renderActiveCommentCard();
+    }
+    await persistComments();
+    showToast(t("popover.sentPinnedToast"));
+  } catch (err) {
+    showToast(t("toast.sendFailed", { err: err instanceof Error ? err.message : String(err) }), 3000);
+  }
+}
+
+async function sendAllDraftComments() {
+  const drafts = state.quotes.filter((q) => getCommentStatus(q) === "draft");
+  if (drafts.length === 0 || !state.canSendMessage) return;
+  const body = drafts
+    .map((q, idx) => `${t("quotes.itemHeader", { index: idx + 1 })}\n${formatQuoteForModel(q)}`)
+    .join("\n\n");
+  const prompt = t("comments.sendAllPrompt", { count: drafts.length, body });
+  try {
+    await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
+    const now = Date.now();
+    for (const q of drafts) {
+      q.status = "sent";
+      q.sentAt = now;
+    }
+    await clearHostModelContext();
+    syncAllCommentViews();
+    if (!el.commentCard.classList.contains("hidden")) {
+      renderActiveCommentCard();
+    }
+    await persistComments();
+    showToast(t("comments.sendAllToast", { count: drafts.length }));
   } catch (err) {
     showToast(t("toast.sendFailed", { err: err instanceof Error ? err.message : String(err) }), 3000);
   }
@@ -2373,8 +3095,8 @@ async function applyStudioPayload(payload: StudioPayload) {
   state.pdfPath = payload.pdfPath;
   state.synctexExists = payload.synctexExists;
   if (rootChanged && Array.isArray(payload.quotes)) {
-    state.quotes = payload.quotes;
-    renderQuotesTray();
+    state.quotes = normalizeLoadedComments(payload.quotes);
+    syncAllCommentViews();
   }
 
   updateProjectChipLabel();
@@ -2630,10 +3352,34 @@ function wireEvents() {
   el.btnCompile.addEventListener("click", () => void saveAndCompile(true));
   el.btnForwardSync.addEventListener("click", () => void runForwardSync());
 
-  // Diagnostics drawer
-  el.btnDiagBadge.addEventListener("click", () => el.diagDrawer.classList.toggle("hidden"));
+  // Diagnostics & Comments drawers
+  el.btnDiagBadge.addEventListener("click", () => {
+    el.commentsDrawer.classList.add("hidden");
+    el.diagDrawer.classList.toggle("hidden");
+  });
   el.btnDiagClose.addEventListener("click", () => el.diagDrawer.classList.add("hidden"));
   el.btnToggleLog.addEventListener("click", () => el.diagLog.classList.toggle("hidden"));
+  el.btnCommentsBadge.addEventListener("click", () => {
+    el.diagDrawer.classList.add("hidden");
+    el.commentsDrawer.classList.toggle("hidden");
+    renderCommentsBadgeAndDrawer();
+  });
+  el.btnCommentsClose.addEventListener("click", () => el.commentsDrawer.classList.add("hidden"));
+  el.btnDrawerSendDrafts.addEventListener("click", () => void sendAllDraftComments());
+  el.btnDrawerClearSent.addEventListener("click", () => {
+    state.quotes = state.quotes.filter((q) => getCommentStatus(q) !== "sent");
+    closeCommentCard();
+    syncAllCommentViews();
+    void persistComments();
+    showToast(t("comments.clearSentToast"));
+  });
+  el.btnDrawerClearAll.addEventListener("click", () => {
+    state.quotes = [];
+    closeCommentCard();
+    syncAllCommentViews();
+    void persistComments();
+    showToast(t("comments.clearAllToast"));
+  });
   el.btnFixErrors.addEventListener("click", async () => {
     if (!state.lastCompile || !state.canSendMessage) return;
     const errs = state.lastCompile.errors
@@ -2838,6 +3584,7 @@ function wireEvents() {
       const scale = Number(wrapper.dataset.scale || state.currentScale);
       const rect = range.getBoundingClientRect();
       const wrapRect = wrapper.getBoundingClientRect();
+      const rects = captureNormalizedSelectionRects(range, wrapper);
       const pdfX = Math.max(0, (rect.left - wrapRect.left) / scale);
       const pdfY = Math.max(
         0,
@@ -2850,6 +3597,7 @@ function wireEvents() {
         file: state.activeFile || state.rootFile || "",
         relFile: getRelFile(state.activeFile || state.rootFile || ""),
         page,
+        rects,
         selectedText,
         anchorX: rect.left + rect.width / 2,
         anchorY: rect.top,
@@ -2883,6 +3631,20 @@ function wireEvents() {
       editorView && mapped.line <= editorView.state.doc.lines
         ? editorView.state.doc.line(mapped.line).text.trim()
         : "";
+    const slot = state.pageSlots[hit.page - 1];
+    const baseW = slot?.baseWidth || state.pdfBasePageWidth;
+    const baseH = slot?.baseHeight || state.pdfBasePageHeight;
+    const syntheticRects: NormalizedRect[] =
+      baseW > 0 && baseH > 0
+        ? [
+            {
+              x: Math.max(0, Math.min(0.94, (hit.pdfX - 24) / baseW)),
+              y: Math.max(0, Math.min(0.96, (hit.pdfY - 8) / baseH)),
+              w: Math.min(0.24, 48 / baseW),
+              h: Math.min(0.03, 16 / baseH),
+            },
+          ]
+        : [];
     showSelectionPopover({
       source: "pdf",
       file: mapped.file,
@@ -2890,6 +3652,7 @@ function wireEvents() {
       startLine: mapped.line,
       endLine: mapped.line,
       page: hit.page,
+      rects: syntheticRects,
       selectedText:
         lineText ||
         t("popover.pdfPosFallback", {
@@ -2902,9 +3665,8 @@ function wireEvents() {
     });
   });
 
-  // Popover buttons
+  // Popover buttons (Codex-style comment-only flow)
   el.btnPopClose.addEventListener("click", () => hidePopover());
-  el.btnPopQuote.addEventListener("click", () => void addSelectionAsQuote());
   el.btnPopComment.addEventListener("click", () => {
     el.popoverCommentBox.classList.remove("hidden");
     if (state.pendingSelection) {
@@ -2923,37 +3685,95 @@ function wireEvents() {
     hidePopover();
   });
   el.btnPopAttachComment.addEventListener("click", () => {
-    void addSelectionAsQuote(el.popoverTextarea.value || t("popover.defaultAttachComment"));
+    void saveSelectionAsDraft(el.popoverTextarea.value);
   });
   el.btnPopSendComment.addEventListener("click", () => {
-    void sendCommentNow(el.popoverTextarea.value);
+    void sendSelectionCommentNow(el.popoverTextarea.value);
   });
   el.popoverTextarea.addEventListener("keydown", (e) => {
     if (isPrimaryMod(e) && e.key === "Enter") {
       e.preventDefault();
-      void sendCommentNow(el.popoverTextarea.value);
+      void sendSelectionCommentNow(el.popoverTextarea.value);
     } else if (e.key === "Escape") {
       hidePopover();
     }
   });
 
-  // Bottom Quotes tray controls
+  // Inline comment detail card controls
+  el.btnCardClose.addEventListener("click", () => closeCommentCard());
+  el.btnCardPrev.addEventListener("click", () => {
+    if (state.activeCardCommentIds.length <= 1) return;
+    state.activeCardIndex =
+      (state.activeCardIndex - 1 + state.activeCardCommentIds.length) %
+      state.activeCardCommentIds.length;
+    state.activeCardEditing = false;
+    renderActiveCommentCard();
+  });
+  el.btnCardNext.addEventListener("click", () => {
+    if (state.activeCardCommentIds.length <= 1) return;
+    state.activeCardIndex = (state.activeCardIndex + 1) % state.activeCardCommentIds.length;
+    state.activeCardEditing = false;
+    renderActiveCommentCard();
+  });
+  el.btnCardJump.addEventListener("click", () => {
+    const c = getActiveCardComment();
+    if (!c) return;
+    void (async () => {
+      if (c.source === "tex") {
+        await scrollPdfToComment(c);
+      } else if (c.file) {
+        await openEditorFile(c.file, c.startLine ?? 1);
+      }
+      closeCommentCard();
+    })();
+  });
+  el.btnCardEdit.addEventListener("click", () => {
+    state.activeCardEditing = true;
+    renderActiveCommentCard();
+    el.commentCardEditor.focus();
+  });
+  el.btnCardCancelEdit.addEventListener("click", () => {
+    state.activeCardEditing = false;
+    renderActiveCommentCard();
+  });
+  el.btnCardSaveEdit.addEventListener("click", async () => {
+    const c = getActiveCardComment();
+    if (!c) return;
+    const nextText = el.commentCardEditor.value.trim();
+    if (nextText) c.comment = nextText;
+    state.activeCardEditing = false;
+    syncAllCommentViews();
+    renderActiveCommentCard();
+    await persistComments();
+    showToast(t("commentCard.updatedToast"));
+  });
+  el.commentCardEditor.addEventListener("keydown", (e) => {
+    if (isPrimaryMod(e) && e.key === "Enter") {
+      e.preventDefault();
+      el.btnCardSaveEdit.click();
+    } else if (e.key === "Escape") {
+      state.activeCardEditing = false;
+      renderActiveCommentCard();
+    }
+  });
+  el.btnCardResolve.addEventListener("click", () => {
+    const c = getActiveCardComment();
+    if (c) void removeComment(c.id, true);
+  });
+  el.btnCardSend.addEventListener("click", () => {
+    const c = getActiveCardComment();
+    if (c) void sendExistingComment(c.id);
+  });
+
+  // Bottom Draft Comments bar controls
   el.btnClearQuotes.addEventListener("click", () => {
-    state.quotes = [];
-    void syncQuotesToHostAndServer();
-    showToast(t("quotes.clearToast"));
+    state.quotes = state.quotes.filter((q) => getCommentStatus(q) !== "draft");
+    closeCommentCard();
+    syncAllCommentViews();
+    void persistComments();
+    showToast(t("comments.clearDraftsToast"));
   });
-  el.btnSendAllQuotes.addEventListener("click", async () => {
-    if (state.quotes.length === 0 || !state.canSendMessage) return;
-    const body = state.quotes
-      .map((q, idx) => `${t("quotes.itemHeader", { index: idx + 1 })}\n${formatQuoteForModel(q)}`)
-      .join("\n\n");
-    const prompt = t("quotes.sendAllPrompt", { count: state.quotes.length, body });
-    await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
-    state.quotes = [];
-    await syncQuotesToHostAndServer();
-    showToast(t("quotes.sendAllToast"));
-  });
+  el.btnSendAllQuotes.addEventListener("click", () => void sendAllDraftComments());
 
   // Dismiss popovers & menus when clicking outside
   document.addEventListener("mousedown", (e) => {
@@ -2961,6 +3781,14 @@ function wireEvents() {
     if (!tNode) return;
     if (!el.popover.classList.contains("hidden") && !el.popover.contains(tNode)) {
       hidePopover();
+    }
+    if (
+      !el.commentCard.classList.contains("hidden") &&
+      !el.commentCard.contains(tNode) &&
+      !tNode.closest(".pdf-comment-pin") &&
+      !tNode.closest(".cm-comment-pin")
+    ) {
+      closeCommentCard();
     }
     if (
       !el.treeViewMenu.classList.contains("hidden") &&
@@ -2986,7 +3814,9 @@ function wireEvents() {
     }
     if (e.key === "Escape") {
       hidePopover();
+      closeCommentCard();
       el.diagDrawer.classList.add("hidden");
+      el.commentsDrawer.classList.add("hidden");
       el.treeViewMenu.classList.add("hidden");
       el.shortcutsPopover.classList.add("hidden");
       return;
@@ -3131,6 +3961,7 @@ async function bootstrap() {
   state.canSendMessage = Boolean(caps?.message);
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 
+  await clearHostModelContext();
   startPolling();
 }
 

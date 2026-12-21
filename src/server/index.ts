@@ -40,6 +40,15 @@ function parseDataDir(): string {
 const DATA_DIR = parseDataDir();
 const STATE_PATH = path.join(DATA_DIR, "state.json");
 
+interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+type CommentStatus = "draft" | "sent" | "resolved";
+
 interface QuoteRecord {
   id: string;
   source: "tex" | "pdf";
@@ -48,9 +57,12 @@ interface QuoteRecord {
   startLine?: number;
   endLine?: number;
   page?: number;
+  rects?: NormalizedRect[];
   selectedText: string;
   comment?: string;
+  status?: CommentStatus;
   createdAt: number;
+  sentAt?: number;
 }
 
 interface PersistedState {
@@ -1009,9 +1021,21 @@ registerAppTool(
           startLine: z.number().optional(),
           endLine: z.number().optional(),
           page: z.number().optional(),
+          rects: z
+            .array(
+              z.object({
+                x: z.number(),
+                y: z.number(),
+                w: z.number(),
+                h: z.number(),
+              })
+            )
+            .optional(),
           selectedText: z.string(),
           comment: z.string().optional(),
+          status: z.enum(["draft", "sent", "resolved"]).optional(),
           createdAt: z.number(),
+          sentAt: z.number().optional(),
         })
       ),
     },

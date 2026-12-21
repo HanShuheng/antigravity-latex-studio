@@ -163,6 +163,32 @@ try {
   assert.ok(typeof poll.structuredContent?.activeFileMtimeMs === "number", "app_poll_state should return activeFileMtimeMs");
   assert.equal(poll.structuredContent?.pdfExists, false);
 
+  // 9. Verify app_save_quotes accepts Codex-style inline comment metadata (rects, status, sentAt)
+  const saveRes = await rpc("tools/call", {
+    name: "app_save_quotes",
+    arguments: {
+      root_file: path.join(repoRoot, "package.json"),
+      quotes: [
+        {
+          id: "c-smoke-1",
+          source: "pdf",
+          file: path.join(repoRoot, "package.json"),
+          relFile: "package.json",
+          startLine: 1,
+          endLine: 2,
+          page: 1,
+          rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.03 }],
+          selectedText: "smoke test snippet",
+          comment: "tighten wording",
+          status: "sent",
+          createdAt: 1700000000000,
+          sentAt: 1700000001000,
+        },
+      ],
+    },
+  });
+  assert.equal(saveRes.structuredContent?.count, 1, "app_save_quotes should persist extended comment record");
+
   console.log("Smoke test passed:", {
     htmlBytes: htmlItem.text.length,
     toolCount: toolsList.tools.length,

@@ -15,6 +15,12 @@
   --success-bg: var(--color-background-success, rgba(26, 127, 55, 0.12));
   --warning: var(--color-text-warning, #9a6700);
   --warning-bg: var(--color-background-warning, rgba(154, 103, 0, 0.12));
+  --comment-draft: #d97706;
+  --comment-draft-soft: rgba(245, 158, 11, 0.18);
+  --comment-draft-border: rgba(217, 119, 6, 0.65);
+  --comment-sent: #16a34a;
+  --comment-sent-soft: rgba(34, 197, 94, 0.14);
+  --comment-sent-border: rgba(22, 163, 74, 0.55);
   --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 
@@ -40,6 +46,12 @@
   --border-secondary: var(--color-border-secondary, #21262d);
   --accent: var(--color-ring-primary, #4f8cff);
   --accent-soft: rgba(79, 140, 255, 0.2);
+  --comment-draft: #f59e0b;
+  --comment-draft-soft: rgba(245, 158, 11, 0.2);
+  --comment-draft-border: rgba(245, 158, 11, 0.65);
+  --comment-sent: #22c55e;
+  --comment-sent-soft: rgba(34, 197, 94, 0.16);
+  --comment-sent-border: rgba(34, 197, 94, 0.55);
 
   /* Syntax colors (dark) */
   --syn-comment: #8b949e;
@@ -1363,4 +1375,374 @@ body.mod-key-held .pdf-page-wrapper,
 body.mod-key-held .textLayer,
 body.mod-key-held .textLayer :is(span, br) {
   cursor: pointer !important;
+}
+
+/* ================= CODEX-STYLE INLINE COMMENTS ================= */
+
+.comments-badge-btn {
+  height: 24px;
+  padding: 0 7px;
+  gap: 4px;
+  color: var(--text-secondary);
+}
+
+.comments-badge-btn.has-drafts {
+  border-color: var(--comment-draft-border);
+  background: var(--comment-draft-soft);
+  color: var(--comment-draft);
+}
+
+.comments-badge-count {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--text-tertiary);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+}
+
+.comments-badge-btn.has-drafts .comments-badge-count {
+  background: var(--comment-draft);
+}
+
+/* Collapsible Comments Drawer */
+.comments-drawer {
+  max-height: 220px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+
+.comments-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-secondary);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.comments-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.comments-drawer-list {
+  overflow-y: auto;
+  padding: 4px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.comments-drawer-empty {
+  padding: 10px 6px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.comment-drawer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.comment-drawer-row:hover {
+  background: var(--bg-tertiary);
+  border-color: var(--border-primary);
+}
+
+.comment-drawer-row.is-draft {
+  border-left: 3px solid var(--comment-draft);
+}
+
+.comment-drawer-row.is-sent {
+  border-left: 3px solid var(--comment-sent);
+}
+
+.comment-drawer-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.comment-drawer-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.comment-drawer-loc {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comment-drawer-text {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comment-drawer-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.comment-status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.comment-status-pill.draft {
+  background: var(--comment-draft-soft);
+  color: var(--comment-draft);
+}
+
+.comment-status-pill.sent {
+  background: var(--comment-sent-soft);
+  color: var(--comment-sent);
+}
+
+/* PDF Comment Annotation Layer */
+.comment-annotation-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.pdf-comment-rect {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.pdf-comment-rect.is-draft {
+  background: rgba(245, 158, 11, 0.22);
+  border-bottom: 1.5px solid rgba(217, 119, 6, 0.72);
+}
+
+.pdf-comment-rect.is-sent {
+  background: rgba(34, 197, 94, 0.15);
+  border-bottom: 1.5px solid rgba(22, 163, 74, 0.55);
+}
+
+.pdf-comment-rect.is-draft.is-hovered,
+.pdf-comment-rect.is-draft.is-active {
+  background: rgba(245, 158, 11, 0.38);
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.65);
+}
+
+.pdf-comment-rect.is-sent.is-hovered,
+.pdf-comment-rect.is-sent.is-active {
+  background: rgba(34, 197, 94, 0.28);
+  box-shadow: 0 0 0 1px rgba(22, 163, 74, 0.55);
+}
+
+.pdf-comment-pin {
+  position: absolute;
+  right: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: pointer;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
+  transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+  padding: 0;
+}
+
+.pdf-comment-pin.is-draft {
+  background: #f59e0b;
+  color: #ffffff;
+}
+
+.pdf-comment-pin.is-sent {
+  background: #16a34a;
+  color: #ffffff;
+  opacity: 0.88;
+}
+
+.pdf-comment-pin:hover,
+.pdf-comment-pin.is-active {
+  transform: scale(1.12);
+  opacity: 1;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.32);
+}
+
+.pdf-comment-pin-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+}
+
+/* CodeMirror Comment Gutter & Line Highlights */
+.editor-host .cm-comment-gutter {
+  width: 20px;
+}
+
+.editor-host .cm-comment-gutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.cm-comment-line.cm-comment-draft {
+  background: rgba(245, 158, 11, 0.11);
+}
+
+.cm-comment-line.cm-comment-sent {
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.cm-comment-pin {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  background: transparent;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.cm-comment-pin.is-draft {
+  color: var(--comment-draft);
+}
+
+.cm-comment-pin.is-sent {
+  color: var(--comment-sent);
+}
+
+.cm-comment-pin:hover {
+  transform: scale(1.16);
+  background: rgba(127, 127, 127, 0.14);
+}
+
+.pop-btn-comment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Comment Detail Card Popover */
+.comment-card-popover {
+  position: fixed;
+  z-index: 1010;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.comment-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.comment-card-header .popover-loc {
+  flex: 1;
+  max-width: none;
+}
+
+.comment-card-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.comment-card-index {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.comment-card-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 2px 2px 0;
+}
+
+.comment-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.comment-card-actions-left,
+.comment-card-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }

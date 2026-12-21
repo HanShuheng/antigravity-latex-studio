@@ -65,6 +65,12 @@
         </div>
 
         <div class="toolbar-right">
+          <button id="btn-comments-badge" class="ghost-btn comments-badge-btn" data-i18n-title="comments.btnTitle" title="查看行内评论列表">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6.2l-2.7 2.2V12h-1a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/>
+            </svg>
+            <span id="comments-badge-count" class="comments-badge-count hidden">0</span>
+          </button>
           <button id="btn-lang" class="ghost-btn lang-btn" data-i18n-title="toolbar.langToggleTitle" title="Switch to English">EN</button>
           <button id="btn-shortcuts" class="icon-btn" data-i18n-title="toolbar.shortcutsTitle" title="快捷键与操作指南">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -102,6 +108,20 @@
         </div>
         <div id="diag-list" class="diag-list"></div>
         <pre id="diag-log" class="diag-log hidden"></pre>
+      </div>
+
+      <!-- Inline Comments Drawer (collapsible) -->
+      <div id="comments-drawer" class="comments-drawer hidden">
+        <div class="comments-drawer-header">
+          <span id="comments-drawer-title">评论</span>
+          <div class="comments-drawer-actions">
+            <button id="btn-drawer-send-drafts" class="primary-btn small hidden"></button>
+            <button id="btn-drawer-clear-sent" class="ghost-btn small hidden" data-i18n="comments.clearSent">清除已发</button>
+            <button id="btn-drawer-clear-all" class="ghost-btn small hidden" data-i18n="comments.clearAll">全部清空</button>
+            <button id="btn-comments-close" class="icon-btn" data-i18n-title="common.close" title="关闭">✕</button>
+          </div>
+        </div>
+        <div id="comments-drawer-list" class="comments-drawer-list"></div>
       </div>
 
       <!-- Shortcuts & Interaction Guide Popover -->
@@ -237,28 +257,28 @@
         </div>
       </main>
 
-      <!-- Bottom Pending Quotes & Comments Tray -->
+      <!-- Bottom Draft Comments Bar (shown only when drafts exist) -->
       <footer id="quotes-tray" class="quotes-tray hidden">
         <div class="quotes-tray-header">
-          <span id="quotes-count" class="quotes-count">已挂载到对话框：0 处</span>
+          <span id="quotes-count" class="quotes-count">待发送评论：0 条</span>
           <div class="quotes-tray-actions">
-            <button id="btn-send-all-quotes" class="primary-btn small" data-i18n="quotes.sendAll">一键全部发送到对话</button>
-            <button id="btn-clear-quotes" class="ghost-btn small" data-i18n="quotes.clear">清空</button>
+            <button id="btn-send-all-quotes" class="primary-btn small">发送全部待发</button>
+            <button id="btn-clear-quotes" class="ghost-btn small" data-i18n="comments.clearDrafts">清空草稿</button>
           </div>
         </div>
         <div id="quotes-chips" class="quotes-chips"></div>
       </footer>
 
-      <!-- Floating Selection Popover (Shared by Left TeX & Right PDF) -->
+      <!-- Floating Selection Popover (Shared by Left TeX & Right PDF, Comment-first) -->
       <div id="selection-popover" class="selection-popover hidden">
         <div class="popover-bar">
           <span id="popover-loc" class="popover-loc"></span>
           <div class="popover-btns">
-            <button id="btn-pop-quote" class="pop-btn primary" data-i18n="popover.quote" data-i18n-title="popover.quoteTitle" title="作为引用标签挂载到 Antigravity 输入框">
-              引用
-            </button>
-            <button id="btn-pop-comment" class="pop-btn" data-i18n="popover.comment" data-i18n-title="popover.commentTitle" title="添加评论并发送或挂载到 Antigravity">
-              评论
+            <button id="btn-pop-comment" class="pop-btn primary pop-btn-comment" data-i18n-title="popover.commentTitle" title="添加行内评论">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6.2l-2.7 2.2V12h-1a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/>
+              </svg>
+              <span data-i18n="popover.comment">评论</span>
             </button>
             <button id="btn-pop-jump" class="pop-btn" data-i18n-title="popover.jumpTitle" title="同步定位到另一侧">定位</button>
             <button id="btn-pop-close" class="pop-btn subtle" data-i18n-title="common.close" title="关闭">✕</button>
@@ -271,11 +291,40 @@
             class="popover-textarea"
             rows="2"
             data-i18n-placeholder="popover.textareaPlaceholder"
-            placeholder="输入评论或修改要求… (⌘Enter 直接发送到对话)"
+            placeholder="写下评论或修改意见… (⌘Enter 直接发送)"
           ></textarea>
           <div class="popover-comment-actions">
-            <button id="btn-pop-attach-comment" class="ghost-btn small" data-i18n="popover.attachComment">加入引用队列</button>
-            <button id="btn-pop-send-comment" class="primary-btn small" data-i18n="popover.sendComment">立即发送到对话</button>
+            <button id="btn-pop-attach-comment" class="ghost-btn small" data-i18n="popover.saveDraft">加入待发</button>
+            <button id="btn-pop-send-comment" class="primary-btn small" data-i18n="popover.sendNow">发送</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Inline Comment Detail Card Popover -->
+      <div id="comment-card-popover" class="comment-card-popover hidden">
+        <div class="comment-card-header">
+          <span id="comment-card-status" class="comment-status-pill"></span>
+          <span id="comment-card-loc" class="popover-loc"></span>
+          <div class="comment-card-nav hidden" id="comment-card-nav">
+            <button id="btn-card-prev" class="pop-btn subtle">‹</button>
+            <span id="comment-card-index" class="comment-card-index">1/1</span>
+            <button id="btn-card-next" class="pop-btn subtle">›</button>
+          </div>
+          <button id="btn-card-close" class="pop-btn subtle" data-i18n-title="common.close" title="关闭">✕</button>
+        </div>
+        <div id="comment-card-excerpt" class="popover-excerpt"></div>
+        <div id="comment-card-body" class="comment-card-body"></div>
+        <textarea id="comment-card-editor" class="popover-textarea hidden" rows="3"></textarea>
+        <div class="comment-card-actions">
+          <div class="comment-card-actions-left">
+            <button id="btn-card-jump" class="pop-btn"></button>
+            <button id="btn-card-edit" class="pop-btn" data-i18n="commentCard.edit">编辑</button>
+            <button id="btn-card-cancel-edit" class="pop-btn hidden" data-i18n="commentCard.cancel">取消</button>
+            <button id="btn-card-save-edit" class="pop-btn primary hidden" data-i18n="commentCard.save">保存</button>
+          </div>
+          <div class="comment-card-actions-right">
+            <button id="btn-card-resolve" class="pop-btn" data-i18n="commentCard.resolve">✓ 解决</button>
+            <button id="btn-card-send" class="pop-btn primary" data-i18n="commentCard.send">发送</button>
           </div>
         </div>
       </div>
