@@ -239,6 +239,21 @@
                 <span id="pdf-status-label" class="mono-label" data-i18n="pdf.statusDefault">PDF 实时预览</span>
               </div>
               <div class="pane-actions">
+                <div class="trans-controls">
+                  <button id="btn-trans-toggle" class="ghost-btn tiny trans-toggle-btn" data-i18n-title="trans.toggleTitle" title="显示/隐藏 PDF 段后译文 (⌘⇧T)">
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="8" cy="8" r="6"/>
+                      <path d="M2 8h12M8 2c1.8 2 1.8 10 0 12M8 2c-1.8 2-1.8 10 0 12"/>
+                    </svg>
+                    <span data-i18n="trans.toggleLabel">译</span>
+                  </button>
+                  <button id="btn-trans-sync" class="ghost-btn tiny trans-sync-btn hidden" data-i18n-title="trans.syncMenuTitle" title="按需同步译文"></button>
+                  <button id="btn-trans-menu" class="icon-btn tiny-icon" data-i18n-title="trans.settingsTitle" title="翻译显示与目标母语设置">
+                    <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M4.5 6.5L8 10l3.5-3.5"/>
+                    </svg>
+                  </button>
+                </div>
                 <span id="page-indicator" class="page-indicator">0 / 0</span>
                 <div class="zoom-group">
                   <button id="btn-zoom-out" class="icon-btn tiny-icon" data-i18n-title="pdf.zoomOutTitle" title="缩小 PDF (⌘- / ⌘滚轮)">−</button>
@@ -328,6 +343,45 @@
           </div>
         </div>
       </div>
+
+      <!-- Translation Settings & Token-Saving Sync Popover -->
+      <div id="trans-popover" class="trans-popover hidden">
+        <div class="trans-pop-section">
+          <div class="trans-pop-label" data-i18n="trans.targetLangLabel">目标母语</div>
+          <div id="trans-lang-presets" class="trans-lang-presets">
+            <button type="button" class="trans-preset-chip" data-lang="简体中文">简体中文</button>
+            <button type="button" class="trans-preset-chip" data-lang="繁體中文">繁體中文</button>
+            <button type="button" class="trans-preset-chip" data-lang="日本語">日本語</button>
+            <button type="button" class="trans-preset-chip" data-lang="한국어">한국어</button>
+            <button type="button" class="trans-preset-chip" data-lang="Français">Français</button>
+            <button type="button" class="trans-preset-chip" data-lang="Deutsch">Deutsch</button>
+            <button type="button" class="trans-preset-chip" data-lang="Español">Español</button>
+          </div>
+          <div class="trans-custom-row">
+            <input id="trans-lang-input" type="text" class="path-input trans-lang-input" data-i18n-placeholder="trans.customLangPlaceholder" placeholder="自定义语言，如 简体中文 / 日本語 / Español" />
+            <button id="btn-trans-apply-lang" type="button" class="primary-btn small" data-i18n="trans.applyLang">应用</button>
+          </div>
+        </div>
+        <div class="trans-pop-section">
+          <div class="trans-pop-label" data-i18n="trans.displayModeLabel">显示方式</div>
+          <div class="trans-mode-group">
+            <button id="btn-trans-mode-expanded" type="button" class="ghost-btn small" data-i18n="trans.modeExpanded">段后展开</button>
+            <button id="btn-trans-mode-collapsed" type="button" class="ghost-btn small" data-i18n="trans.modeCollapsed">段尾折叠条</button>
+          </div>
+        </div>
+        <div class="trans-pop-section">
+          <div id="trans-sync-stats" class="trans-sync-stats"></div>
+          <div class="trans-sync-actions">
+            <button id="btn-sync-stale" type="button" class="primary-btn small trans-sync-action hidden"></button>
+            <button id="btn-sync-page" type="button" class="ghost-btn small trans-sync-action"></button>
+            <button id="btn-sync-file" type="button" class="ghost-btn small trans-sync-action"></button>
+            <button id="btn-sync-all" type="button" class="ghost-btn small trans-sync-action"></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Two-Column Translation Floating Card -->
+      <div id="trans-floating-card" class="trans-floating-card hidden"></div>
 
       <!-- Toast Notification -->
       <div id="toast" class="toast hidden"></div>

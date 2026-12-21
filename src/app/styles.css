@@ -1746,3 +1746,434 @@ body.mod-key-held .textLayer :is(span, br) {
   align-items: center;
   gap: 4px;
 }
+
+/* ================= INLINE INTERLINEAR PDF TRANSLATIONS ================= */
+
+.trans-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  border-right: 1px solid var(--border-secondary);
+}
+
+.trans-toggle-btn {
+  gap: 3px;
+  padding: 0 6px;
+  font-weight: 500;
+}
+
+.trans-toggle-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.trans-sync-btn.has-pending {
+  background: var(--comment-draft-soft);
+  border-color: var(--comment-draft-border);
+  color: var(--comment-draft);
+  font-weight: 600;
+}
+
+.trans-sync-btn.is-synced {
+  background: var(--comment-sent-soft);
+  border-color: var(--comment-sent-border);
+  color: var(--comment-sent);
+}
+
+.trans-sync-btn.is-progress {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+}
+
+.trans-popover {
+  position: fixed;
+  top: 72px;
+  right: 12px;
+  z-index: 1020;
+  width: 316px;
+  max-width: calc(100vw - 16px);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trans-pop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trans-pop-section + .trans-pop-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.trans-pop-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.trans-lang-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.trans-preset-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.trans-preset-chip:hover {
+  background: var(--bg-tertiary);
+}
+
+.trans-preset-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.trans-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trans-lang-input {
+  min-width: 0;
+  height: 24px;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+}
+
+.trans-mode-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.trans-mode-group .ghost-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.trans-sync-stats {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.trans-sync-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.trans-sync-action {
+  width: 100%;
+  justify-content: center;
+}
+
+/* Sliced Interlinear PDF Page Mode */
+.pdf-page-wrapper.has-interlinear {
+  contain: none;
+  height: auto !important;
+  overflow: visible;
+}
+
+.pdf-page-wrapper.has-interlinear > canvas,
+.pdf-page-wrapper.has-interlinear > .textLayer,
+.pdf-page-wrapper.has-interlinear > .synctex-highlight-layer,
+.pdf-page-wrapper.has-interlinear > .comment-annotation-layer {
+  display: none !important;
+}
+
+.pdf-interlinear-host {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  background: #ffffff;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.pdf-slice-band {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: #ffffff;
+}
+
+.pdf-slice-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-slice-overlay {
+  position: absolute;
+  left: 0;
+  right: 0;
+  width: 100%;
+  pointer-events: none;
+}
+
+.pdf-slice-overlay .textLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.pdf-slice-overlay .textLayer :is(span, br) {
+  pointer-events: auto;
+}
+
+.pdf-slice-overlay .comment-annotation-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.pdf-slice-overlay .synctex-highlight-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* Inline translation block inserted cleanly between PDF slices */
+.pdf-trans-block {
+  position: relative;
+  box-sizing: border-box;
+  margin: 4px 0 6px;
+  padding: 6px 10px 6px 11px;
+  background: #f1f5f9;
+  border-left: 2.5px solid #3b82f6;
+  border-radius: 0 5px 5px 0;
+  color: #1e293b;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.65;
+  text-align: left;
+  user-select: text;
+}
+
+.pdf-trans-block.is-heading {
+  background: #eef2ff;
+  border-left-color: #6366f1;
+  font-weight: 600;
+  padding: 4px 10px;
+}
+
+.pdf-trans-block.is-stale {
+  background: #fffbeb;
+  border-left-color: #f59e0b;
+}
+
+.pdf-trans-block.is-stale .pdf-trans-text {
+  opacity: 0.72;
+}
+
+.pdf-trans-block.is-rewritten {
+  background: #fffbeb;
+  border-left: 2.5px dashed #f59e0b;
+  padding: 5px 10px;
+}
+
+.pdf-trans-rewritten-hint {
+  font-size: 11px;
+  color: #92400e;
+}
+
+.pdf-trans-block.is-missing {
+  background: #f8fafc;
+  border-left: 2px dashed #94a3b8;
+  padding: 3px 9px;
+  color: #64748b;
+  font-size: 11px;
+}
+
+.pdf-trans-block.is-collapsed {
+  padding: 2px 8px;
+  background: #f8fafc;
+  border-left: 2px solid #94a3b8;
+  cursor: pointer;
+}
+
+.pdf-trans-block.is-collapsed.is-stale {
+  background: #fffbeb;
+  border-left-color: #f59e0b;
+}
+
+.pdf-trans-block.is-collapsed:hover {
+  background: #e2e8f0;
+}
+
+.pdf-trans-collapsed-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.4;
+}
+
+.pdf-trans-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+  min-height: 18px;
+}
+
+.pdf-trans-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pdf-trans-stale-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pdf-trans-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  flex-shrink: 0;
+}
+
+.pdf-trans-block:hover .pdf-trans-actions,
+.pdf-trans-block:focus-within .pdf-trans-actions,
+.pdf-trans-block.is-missing .pdf-trans-actions,
+.pdf-trans-block.is-stale .pdf-trans-actions {
+  opacity: 1;
+}
+
+.pdf-trans-act-btn {
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.9);
+  color: #334155;
+  font-size: 10px;
+  font-weight: 500;
+  cursor: pointer;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.pdf-trans-act-btn:hover {
+  background: #ffffff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+
+.pdf-trans-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pdf-trans-math {
+  font-family: "Times New Roman", Georgia, Cambria, serif;
+  font-style: italic;
+  color: #0f172a;
+  padding: 0 1px;
+}
+
+.pdf-trans-missing-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Two-Column Fallback */
+.pdf-twocol-pin {
+  position: absolute;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid #3b82f6;
+  background: rgba(239, 246, 255, 0.95);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 6;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+}
+
+.pdf-twocol-pin.is-stale {
+  border-color: #f59e0b;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.pdf-twocol-footer {
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pdf-twocol-footer-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+}
+
+.trans-floating-card {
+  position: fixed;
+  z-index: 1025;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  max-height: 260px;
+  overflow-y: auto;
+  background: #ffffff;
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+  padding: 8px 10px;
+}

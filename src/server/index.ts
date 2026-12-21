@@ -23,6 +23,15 @@ import {
   type WorkspaceTreeNode,
 } from "./tex_engine.js";
 import { synctexForward, synctexReverse } from "./synctex.js";
+import {
+  buildTranslationState,
+  getStaleTranslationHint,
+  getTranslationRevisionFast,
+  getTranslationTasks,
+  saveTranslations,
+  setTranslationPrefs,
+  type TranslationScope,
+} from "./translation.js";
 
 const APP_URI = "ui://latex-studio/app.html";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -532,6 +541,12 @@ registerAppTool(
           }
         }
       }
+      const staleHint = getStaleTranslationHint(DATA_DIR, payload.rootFile, payload.pdfPath);
+      if (staleHint) {
+        summaryLines.push(
+          `Translations (${staleHint.targetLanguage}): ${staleHint.staleCount} modified paragraph(s) out of sync (unchanged paragraphs cached; call latex_get_translation_tasks with scope="stale_only" and latex_save_translations).`
+        );
+      }
     }
 
     return {
@@ -586,6 +601,14 @@ server.registerTool(
     }
     if (!res.ok && res.logTail) {
       lines.push("\n--- Build log tail ---\n" + res.logTail.slice(-2500));
+    }
+    if (res.ok) {
+      const staleHint = getStaleTranslationHint(DATA_DIR, res.rootFile, res.pdfPath);
+      if (staleHint) {
+        lines.push(
+          `Translations (${staleHint.targetLanguage}): ${staleHint.staleCount} modified paragraph(s) out of sync (unchanged paragraphs cached; call latex_get_translation_tasks with scope="stale_only" and latex_save_translations).`
+        );
+      }
     }
 
     return {
@@ -861,6 +884,7 @@ registerAppTool(
         pdfExists: pdfStat !== null,
         pdfSize: pdfStat ? pdfStat.size : null,
         synctexExists: statSafe(synctexPath) !== null,
+        translationRevision: getTranslationRevisionFast(DATA_DIR, absRoot),
       },
     };
   }
@@ -1048,6 +1072,166 @@ registerAppTool(
     return {
       content: [{ type: "text", text: "saved" }],
       structuredContent: { count: quotes.length },
+    };
+  }
+);
+
+// 5. Model-visible token-saving inline PDF translation tools
+server.registerTool(
+  "latex_get_translation_tasks",
+  {
+    title: "Get Pending Translation Tasks",
+    description:
+      "Fetch ONLY untranslated or modified (stale) LaTeX paragraphs for inline PDF translation. Already-translated unchanged paragraphs are cached by content hash and never returned to save tokens.",
+    inputSchema: {
+      tex_file: z.string().describe("Absolute path to the .tex file (root or subfile)."),
+      target_language: z.string().optional().describe("Target native language name, e.g. 简体中文, 日本語, Español."),
+      scope: z
+        .enum(["stale_only", "page", "file", "all"])
+        .optional()
+        .describe("Which pending blocks to fetch (default: stale_only to minimize tokens)."),
+      page: z.number().int().positive().optional().describe("1-based PDF page number when scope='page'."),
+      active_file: z.string().optional().describe("Absolute .tex path when scope='file'."),
+      block_hash: z.string().optional().describe("Optional single paragraph hash for explicit re-translation."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(30)
+        .optional()
+        .describe("Max paragraphs per call (default: 20 for all/file, 12 otherwise; max: 30)."),
+    },
+  },
+  async (args) => {
+    const abs = resolveInputPath(args.tex_file);
+    if (!fs.existsSync(abs)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `TeX file not found: ${abs}` }],
+      };
+    }
+    const rootFile = resolveTexRoot(abs);
+    const stem = path.basename(rootFile, path.extname(rootFile));
+    const pdfPath = path.join(path.dirname(rootFile), `${stem}.pdf`);
+    const res = getTranslationTasks(DATA_DIR, rootFile, pdfPath, {
+      targetLanguage: args.target_language,
+      scope: args.scope as TranslationScope | undefined,
+      page: args.page,
+      activeFile: args.active_file,
+      blockHash: args.block_hash,
+      limit: args.limit,
+    });
+    const lines: string[] = [
+      `Language: ${res.targetLanguage} | Scope: ${res.scope} | Progress: ${res.totalSynced}/${res.totalBlocks} | Returned: ${res.tasks.length} | Skipped cached unchanged: ${res.cachedUnchangedSkipped} | Remaining pending: ${res.remainingPending}`,
+    ];
+    for (const item of res.tasks) {
+      lines.push(`[${item.hash}] (${item.status}, ${item.kind}, ${item.loc})\n${item.text}`);
+    }
+    return {
+      content: [{ type: "text", text: lines.join("\n\n") }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+server.registerTool(
+  "latex_save_translations",
+  {
+    title: "Save Inline PDF Translations",
+    description:
+      "Save translated paragraphs (keyed by content hash) into the local LaTeX Studio cache so the PDF preview updates live and unchanged paragraphs are never re-translated.",
+    inputSchema: {
+      tex_file: z.string().describe("Absolute path to the .tex file (root or subfile)."),
+      target_language: z.string().optional().describe("Target native language name matching the task."),
+      items: z
+        .array(
+          z.object({
+            hash: z.string().describe("Content hash from latex_get_translation_tasks."),
+            translation: z.string().describe("Accurate native-language translation preserving $...$ math."),
+          })
+        )
+        .describe("Translated paragraph entries to cache."),
+    },
+  },
+  async (args) => {
+    const abs = resolveInputPath(args.tex_file);
+    if (!fs.existsSync(abs)) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `TeX file not found: ${abs}` }],
+      };
+    }
+    const rootFile = resolveTexRoot(abs);
+    const stem = path.basename(rootFile, path.extname(rootFile));
+    const pdfPath = path.join(path.dirname(rootFile), `${stem}.pdf`);
+    const res = saveTranslations(DATA_DIR, rootFile, pdfPath, args.target_language, args.items);
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Saved ${res.saved} translation(s) (${res.targetLanguage}). Synced: ${res.totalSynced}, Remaining stale: ${res.remainingStale}, Remaining missing: ${res.remainingMissing}.`,
+        },
+      ],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+// App-only translation state & preference tools
+registerAppTool(
+  server,
+  "app_get_translations",
+  {
+    description: "Fetch paragraph-level inline translations and SyncTeX geometry for the PDF viewer.",
+    inputSchema: {
+      root_file: z.string(),
+      pdf_path: z.string().optional(),
+      target_language: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ root_file, pdf_path, target_language }) => {
+    const absRoot = resolveInputPath(root_file);
+    const stem = path.basename(absRoot, path.extname(absRoot));
+    const resolvedPdf = pdf_path
+      ? resolveInputPath(pdf_path)
+      : path.join(path.dirname(absRoot), `${stem}.pdf`);
+    const res = buildTranslationState(DATA_DIR, absRoot, resolvedPdf, target_language);
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  }
+);
+
+registerAppTool(
+  server,
+  "app_set_translation_prefs",
+  {
+    description: "Persist inline PDF translation preferences (target language, enabled, display mode).",
+    inputSchema: {
+      root_file: z.string(),
+      pdf_path: z.string().optional(),
+      target_language: z.string().optional(),
+      enabled: z.boolean().optional(),
+      display_mode: z.enum(["expanded", "collapsed"]).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ root_file, pdf_path, target_language, enabled, display_mode }) => {
+    const absRoot = resolveInputPath(root_file);
+    const stem = path.basename(absRoot, path.extname(absRoot));
+    const resolvedPdf = pdf_path
+      ? resolveInputPath(pdf_path)
+      : path.join(path.dirname(absRoot), `${stem}.pdf`);
+    const res = setTranslationPrefs(DATA_DIR, absRoot, resolvedPdf, {
+      targetLanguage: target_language,
+      enabled,
+      displayMode: display_mode,
+    });
+    return {
+      content: [{ type: "text", text: "saved" }],
+      structuredContent: res as unknown as Record<string, unknown>,
     };
   }
 );

@@ -147,6 +147,54 @@ interface PendingSelection {
   anchorY: number;
 }
 
+interface TranslatedBlockView {
+  id: string;
+  anchorKey: string;
+  file: string;
+  relFile: string;
+  startLine: number;
+  endLine: number;
+  kind: "title" | "heading" | "paragraph" | "item" | "caption";
+  sourceTex: string;
+  hash: string;
+  page?: number;
+  startPage?: number;
+  cutBp?: number;
+  startBp?: number;
+  bottomBp?: number;
+  leftBp?: number;
+  rightBp?: number;
+  status: "synced" | "stale" | "missing";
+  staleReason?: "edited" | "rewritten";
+  translation: string | null;
+  updatedAt?: number;
+}
+
+interface SerializedPageLayout {
+  page: number;
+  columns: 1 | 2;
+  pageTextLeft: number;
+  pageTextRight: number;
+}
+
+interface TranslationSummary {
+  total: number;
+  synced: number;
+  stale: number;
+  missing: number;
+}
+
+interface TranslationStateResponse {
+  rootFile: string;
+  targetLanguage: string;
+  enabled: boolean;
+  displayMode: "expanded" | "collapsed";
+  revision: number;
+  summary: TranslationSummary;
+  blocks: TranslatedBlockView[];
+  pageLayouts: SerializedPageLayout[];
+}
+
 interface PageSlot {
   pageNum: number;
   wrapper: HTMLDivElement;
@@ -154,6 +202,7 @@ interface PageSlot {
   textLayerDiv: HTMLDivElement;
   hlLayer: HTMLDivElement;
   commentLayer: HTMLDivElement;
+  interlinearHost: HTMLDivElement;
   baseWidth: number;
   baseHeight: number;
   widthPx: number;
@@ -389,6 +438,21 @@ const el = {
   editorHost: document.getElementById("editor-host") as HTMLDivElement,
 
   pdfStatusLabel: document.getElementById("pdf-status-label") as HTMLSpanElement,
+  btnTransToggle: document.getElementById("btn-trans-toggle") as HTMLButtonElement,
+  btnTransSync: document.getElementById("btn-trans-sync") as HTMLButtonElement,
+  btnTransMenu: document.getElementById("btn-trans-menu") as HTMLButtonElement,
+  transPopover: document.getElementById("trans-popover") as HTMLDivElement,
+  transLangPresets: document.getElementById("trans-lang-presets") as HTMLDivElement,
+  transLangInput: document.getElementById("trans-lang-input") as HTMLInputElement,
+  btnTransApplyLang: document.getElementById("btn-trans-apply-lang") as HTMLButtonElement,
+  btnTransModeExpanded: document.getElementById("btn-trans-mode-expanded") as HTMLButtonElement,
+  btnTransModeCollapsed: document.getElementById("btn-trans-mode-collapsed") as HTMLButtonElement,
+  transSyncStats: document.getElementById("trans-sync-stats") as HTMLDivElement,
+  btnSyncStale: document.getElementById("btn-sync-stale") as HTMLButtonElement,
+  btnSyncPage: document.getElementById("btn-sync-page") as HTMLButtonElement,
+  btnSyncFile: document.getElementById("btn-sync-file") as HTMLButtonElement,
+  btnSyncAll: document.getElementById("btn-sync-all") as HTMLButtonElement,
+  transFloatingCard: document.getElementById("trans-floating-card") as HTMLDivElement,
   pdfScroll: document.getElementById("pdf-scroll") as HTMLDivElement,
   pdfEmpty: document.getElementById("pdf-empty") as HTMLDivElement,
   pdfPages: document.getElementById("pdf-pages") as HTMLDivElement,
@@ -476,6 +540,18 @@ const state = {
   activeCardIndex: 0,
   activeCardEditing: false,
   activeCardAnchor: null as { x: number; y: number } | null,
+
+  // Inline interlinear PDF translation state
+  translationVisible: false,
+  translationTargetLang: "简体中文",
+  translationDisplayMode: "expanded" as "expanded" | "collapsed",
+  translationRevision: 0,
+  translationSummary: { total: 0, synced: 0, stale: 0, missing: 0 } as TranslationSummary,
+  translationBlocks: [] as TranslatedBlockView[],
+  translationPageLayouts: new Map<number, SerializedPageLayout>(),
+  collapsedBlockIds: new Set<string>(),
+  expandedBlockIds: new Set<string>(),
+  translationFetchInFlight: false,
 
   // PDF viewer bounded state
   pdfDoc: null as pdfjsLib.PDFDocumentProxy | null,
@@ -646,6 +722,7 @@ function renderShortcutsPopover() {
     { desc: t("shortcuts.reverseSync"), keys: [modKey, t("shortcuts.clickKey"), t("shortcuts.dblClickKey")] },
     { desc: t("shortcuts.zoom"), keys: [modKey, t("shortcuts.wheelKey"), "+ / − / 0"] },
     { desc: t("shortcuts.sidebar"), keys: [modKey, "B / 1"] },
+    { desc: t("shortcuts.translation"), keys: [modKey, "⇧", "T"] },
     { desc: t("shortcuts.quote"), keys: [t("shortcuts.selectText")] },
   ];
 
@@ -703,6 +780,7 @@ function applyI18n() {
     renderDiagnostics(state.lastCompile, false);
   }
   syncAllCommentViews();
+  updateTranslationControlsUI();
   if (!el.commentCard.classList.contains("hidden")) {
     renderActiveCommentCard();
   }
@@ -988,6 +1066,7 @@ function evictPageSlot(slot: PageSlot) {
   slot.renderedScale = 0;
   slot.textScale = 0;
   slot.wrapper.dataset.renderedScale = "0";
+  clearInterlinearOnSlot(slot);
   state.renderedPages.delete(slot.pageNum);
   if (slot.pdfPage) {
     try {
@@ -1079,6 +1158,9 @@ function applyPdfVisualScale(nextScale: number, anchorX?: number, anchorY?: numb
     y += newH + PDF_PAGE_GAP;
 
     // Update contained wrapper size ONLY (never --scale-factor on wrapper; canvas scales via CSS 100%)
+    if (slot.wrapper.classList.contains("has-interlinear")) {
+      clearInterlinearOnSlot(slot);
+    }
     slot.wrapper.style.width = `${newW}px`;
     slot.wrapper.style.height = `${newH}px`;
     slot.wrapper.dataset.scale = String(nextScale);
@@ -1127,6 +1209,7 @@ function commitPdfZoomRender() {
   }
 
   renderPdfCommentPins();
+  applyInterlinearToAllRenderedPages();
   if (!state.pageObserver) {
     attachPageObserver(state.pdfDoc);
   }
@@ -1341,6 +1424,7 @@ async function saveAndCompile(saveFirst = true) {
       el.diagDrawer.classList.add("hidden");
       state.pdfPath = compileResult.pdfPath;
       state.pdfMtimeMs = compileResult.pdfMtimeMs;
+      await loadTranslationsFromServer();
       await loadPdfFromServer(compileResult.pdfPath, true);
       showToast(t("toast.compileSuccess", { sec: (compileResult.durationMs / 1000).toFixed(1) }));
     } else if (!compileResult.ok) {
@@ -1597,6 +1681,10 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
     commentLayer.className = "comment-annotation-layer";
     wrapper.appendChild(commentLayer);
 
+    const interlinearHost = document.createElement("div");
+    interlinearHost.className = "pdf-interlinear-host";
+    wrapper.appendChild(interlinearHost);
+
     slots.push({
       pageNum: p,
       wrapper,
@@ -1604,6 +1692,7 @@ async function renderPdfBytes(bytes: Uint8Array, preserveScroll: boolean) {
       textLayerDiv,
       hlLayer,
       commentLayer,
+      interlinearHost,
       baseWidth: baseVp.width,
       baseHeight: baseVp.height,
       widthPx: defaultW,
@@ -1725,6 +1814,10 @@ async function renderSinglePage(
     if (slot.textLayer) {
       try {
         slot.textLayer.update({ viewport });
+        if (state.translationVisible) {
+          applyInterlinearToSlot(slot);
+          syncInterlinearMetrics();
+        }
         return;
       } catch {
         // Fallback to clean TextLayer rebuild if update throws
@@ -1759,6 +1852,10 @@ async function renderSinglePage(
       return;
     }
     slot.textLayer = textLayer;
+    if (state.translationVisible) {
+      applyInterlinearToSlot(slot);
+      syncInterlinearMetrics();
+    }
   } catch {
     state.activeRenderTask = null;
     state.activeTextLayerTask = null;
@@ -1793,11 +1890,15 @@ function updateCurrentPageIndicator() {
       hi = mid - 1;
     }
   }
+  const prevPage = state.currentPage;
   state.currentPage = active;
   const text = `${active} / ${state.totalPages}`;
   if (text !== state.lastPageText) {
     state.lastPageText = text;
     el.pageIndicator.textContent = text;
+  }
+  if (active !== prevPage && (state.translationVisible || !el.transPopover.classList.contains("hidden"))) {
+    updateTranslationControlsUI();
   }
 }
 
@@ -1897,22 +1998,42 @@ function normalizeLoadedComments(raw: QuoteRecord[]): QuoteRecord[] {
 }
 
 function captureNormalizedSelectionRects(range: Range, wrapper: HTMLDivElement): NormalizedRect[] {
-  const wrapRect = wrapper.getBoundingClientRect();
-  if (wrapRect.width <= 1 || wrapRect.height <= 1) return [];
+  const startNode =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as HTMLElement)
+      : range.startContainer.parentElement;
+  const band = startNode?.closest(".pdf-slice-band") as HTMLDivElement | null;
+  const scale = Number(wrapper.dataset.scale || state.currentScale) || 1;
+  const baseH = Number(wrapper.dataset.baseHeight || state.pdfBasePageHeight) || 792;
+
+  const refEl = band ?? wrapper;
+  const refRect = refEl.getBoundingClientRect();
+  if (refRect.width <= 1 || refRect.height <= 1) return [];
+  const yStartBp = band ? Number(band.dataset.yStartBp || 0) : 0;
+
   const rawRects: NormalizedRect[] = [];
   for (const r of Array.from(range.getClientRects())) {
     if (r.width < 1 || r.height < 1) continue;
-    const interLeft = Math.max(r.left, wrapRect.left);
-    const interTop = Math.max(r.top, wrapRect.top);
-    const interRight = Math.min(r.right, wrapRect.right);
-    const interBottom = Math.min(r.bottom, wrapRect.bottom);
+    const interLeft = Math.max(r.left, refRect.left);
+    const interTop = Math.max(r.top, refRect.top);
+    const interRight = Math.min(r.right, refRect.right);
+    const interBottom = Math.min(r.bottom, refRect.bottom);
     if (interRight - interLeft < 1 || interBottom - interTop < 1) continue;
-    rawRects.push({
-      x: (interLeft - wrapRect.left) / wrapRect.width,
-      y: (interTop - wrapRect.top) / wrapRect.height,
-      w: (interRight - interLeft) / wrapRect.width,
-      h: (interBottom - interTop) / wrapRect.height,
-    });
+    if (band) {
+      rawRects.push({
+        x: (interLeft - refRect.left) / refRect.width,
+        y: Math.max(0, Math.min(1, (yStartBp + (interTop - refRect.top) / scale) / baseH)),
+        w: (interRight - interLeft) / refRect.width,
+        h: Math.max(0.008, Math.min(1, (interBottom - interTop) / (scale * baseH))),
+      });
+    } else {
+      rawRects.push({
+        x: (interLeft - refRect.left) / refRect.width,
+        y: (interTop - refRect.top) / refRect.height,
+        w: (interRight - interLeft) / refRect.width,
+        h: (interBottom - interTop) / refRect.height,
+      });
+    }
   }
   if (rawRects.length === 0) return [];
   rawRects.sort((a, b) => (Math.abs(a.y - b.y) < 0.008 ? a.x - b.x : a.y - b.y));
@@ -2188,6 +2309,760 @@ function renderPdfCommentPins() {
     slot.commentLayer.appendChild(frag);
   }
   updateActivePdfPinClasses();
+  if (state.translationVisible) {
+    applyInterlinearToAllRenderedPages();
+  }
+}
+
+// ================= INLINE INTERLINEAR PDF TRANSLATION =================
+
+function clearInterlinearOnSlot(slot: PageSlot) {
+  slot.wrapper.classList.remove("has-interlinear");
+  slot.interlinearHost.replaceChildren();
+  const twocolFooter = slot.wrapper.querySelector(".pdf-twocol-footer");
+  twocolFooter?.remove();
+  for (const pin of Array.from(slot.commentLayer.querySelectorAll(".pdf-twocol-pin"))) {
+    pin.remove();
+  }
+  const restoreH = Math.round(slot.baseHeight * state.currentScale);
+  slot.heightPx = restoreH;
+  slot.wrapper.style.height = `${restoreH}px`;
+}
+
+function syncInterlinearMetrics() {
+  let y = PDF_PAD_TOP;
+  let maxW = 0;
+  for (let i = 0; i < state.pageSlots.length; i++) {
+    const slot = state.pageSlots[i];
+    const measuredH = slot.wrapper.classList.contains("has-interlinear")
+      ? Math.max(slot.wrapper.offsetHeight, Math.round(slot.baseHeight * state.currentScale))
+      : Math.round(slot.baseHeight * state.currentScale);
+    slot.widthPx = Math.round(slot.baseWidth * state.currentScale);
+    slot.heightPx = measuredH;
+    slot.topPx = y;
+    if (slot.widthPx > maxW) maxW = slot.widthPx;
+    y += measuredH + PDF_PAGE_GAP;
+  }
+  state.pdfContentHeight =
+    state.pageSlots.length > 0 ? y - PDF_PAGE_GAP + PDF_PAD_BOTTOM : 0;
+  state.pdfContentWidth = maxW > 0 ? maxW + PDF_PAD_X : 0;
+  updateCurrentPageIndicator();
+}
+
+function formatTexMathToUnicode(raw: string): string {
+  return raw
+    .replace(/\\(?:mbox|text|mathrm|emph|textbf|mathit|mathcal|mathsf|operatorname)\s*\{([^{}]*)\}/g, "$1")
+    .replace(/\\HH/g, "HH")
+    .replace(/\\ge(?:q)?\b/g, "≥")
+    .replace(/\\le(?:q)?\b/g, "≤")
+    .replace(/\\neq\b/g, "≠")
+    .replace(/\\approx\b/g, "≈")
+    .replace(/\\equiv\b/g, "≡")
+    .replace(/\\lceil/g, "⌈")
+    .replace(/\\rceil/g, "⌉")
+    .replace(/\\lfloor/g, "⌊")
+    .replace(/\\rfloor/g, "⌋")
+    .replace(/\\to\b/g, "→")
+    .replace(/\\rightarrow\b/g, "→")
+    .replace(/\\Rightarrow\b/g, "⇒")
+    .replace(/\\times\b/g, "×")
+    .replace(/\\cdot\b/g, "·")
+    .replace(/\\in\b/g, "∈")
+    .replace(/\\notin\b/g, "∉")
+    .replace(/\\subset(?:eq)?\b/g, "⊆")
+    .replace(/\\cup\b/g, "∪")
+    .replace(/\\cap\b/g, "∩")
+    .replace(/\\setminus\b/g, "∖")
+    .replace(/\\infty\b/g, "∞")
+    .replace(/\\alpha\b/g, "α")
+    .replace(/\\beta\b/g, "β")
+    .replace(/\\gamma\b/g, "γ")
+    .replace(/\\delta\b/g, "δ")
+    .replace(/\\epsilon\b/g, "ε")
+    .replace(/\\lambda\b/g, "λ")
+    .replace(/\\mu\b/g, "μ")
+    .replace(/\\pi\b/g, "π")
+    .replace(/\\sigma\b/g, "σ")
+    .replace(/\\theta\b/g, "θ")
+    .replace(/\\log\b/g, "log")
+    .replace(/\\min\b/g, "min")
+    .replace(/\\max\b/g, "max")
+    .replace(/\\dots|\\ldots|\\cdots/g, "…")
+    .replace(/\\[,;! ]/g, " ")
+    .replace(/\\([{}%])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function appendFormattedMath(parent: HTMLElement, mathText: string) {
+  const span = document.createElement("span");
+  span.className = "pdf-trans-math";
+  const cleaned = formatTexMathToUnicode(mathText);
+  const tokenRe = /(\^\{[^}]+\}|\^[a-zA-Z0-9+-]|_\{[^}]+\}|_[a-zA-Z0-9+-])/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    if (m.index > lastIdx) {
+      span.appendChild(document.createTextNode(cleaned.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    const isSup = tok[0] === "^";
+    const val = tok.startsWith("^{") || tok.startsWith("_{") ? tok.slice(2, -1) : tok.slice(1);
+    const elNode = document.createElement(isSup ? "sup" : "sub");
+    elNode.textContent = val;
+    span.appendChild(elNode);
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < cleaned.length) {
+    span.appendChild(document.createTextNode(cleaned.slice(lastIdx)));
+  }
+  parent.appendChild(span);
+}
+
+function renderFormattedTranslation(container: HTMLElement, text: string) {
+  container.replaceChildren();
+  const re = /(\$[^$]+\$|\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      container.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith("$") && tok.endsWith("$")) {
+      appendFormattedMath(container, tok.slice(1, -1));
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      container.appendChild(strong);
+    } else if (tok.startsWith("`") && tok.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = tok.slice(1, -1);
+      container.appendChild(code);
+    }
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    container.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function isBlockExpanded(block: TranslatedBlockView): boolean {
+  if (block.status === "missing") return true;
+  if (state.expandedBlockIds.has(block.id)) return true;
+  if (state.collapsedBlockIds.has(block.id)) return false;
+  return state.translationDisplayMode === "expanded";
+}
+
+function openCommentForTranslationBlock(block: TranslatedBlockView, anchorEl: HTMLElement) {
+  const rect = anchorEl.getBoundingClientRect();
+  const slot = block.page ? state.pageSlots[block.page - 1] : null;
+  const baseW = slot?.baseWidth || state.pdfBasePageWidth || 612;
+  const baseH = slot?.baseHeight || state.pdfBasePageHeight || 792;
+  const normRects: NormalizedRect[] =
+    block.page && block.startBp !== undefined && block.bottomBp !== undefined
+      ? [
+          {
+            x: Math.max(0, Math.min(0.9, (block.leftBp ?? 36) / baseW)),
+            y: Math.max(0, Math.min(0.95, block.startBp / baseH)),
+            w: Math.max(0.08, Math.min(0.92, ((block.rightBp ?? baseW - 36) - (block.leftBp ?? 36)) / baseW)),
+            h: Math.max(0.015, Math.min(0.4, (block.bottomBp - block.startBp) / baseH)),
+          },
+        ]
+      : [];
+
+  showSelectionPopover(
+    {
+      source: "pdf",
+      file: block.file,
+      relFile: block.relFile,
+      startLine: block.startLine,
+      endLine: block.endLine,
+      page: block.page,
+      rects: normRects,
+      selectedText: block.sourceTex,
+      anchorX: rect.left + rect.width / 2,
+      anchorY: rect.top,
+    },
+    true
+  );
+}
+
+function createTranslationBlockElement(block: TranslatedBlockView, slot: PageSlot): HTMLDivElement {
+  const card = document.createElement("div");
+  const isStale = block.status === "stale";
+  const isMissing = block.status === "missing";
+  const expanded = isBlockExpanded(block);
+
+  card.className = "pdf-trans-block";
+  if (block.kind === "heading" || block.kind === "title") card.classList.add("is-heading");
+  const isRewritten = isStale && (block.staleReason === "rewritten" || !block.translation);
+  if (isRewritten) card.classList.add("is-rewritten");
+  else if (isStale) card.classList.add("is-stale");
+  if (isMissing) card.classList.add("is-missing");
+  if (!expanded && !isRewritten) card.classList.add("is-collapsed");
+
+  const leftBp = block.leftBp ?? 36;
+  const rightBp = block.rightBp ?? slot.baseWidth - 36;
+  const leftPct = Math.max(3, Math.min(22, (leftBp / Math.max(1, slot.baseWidth)) * 100));
+  const widthPct = Math.max(
+    55,
+    Math.min(94 - leftPct, ((rightBp - leftBp) / Math.max(1, slot.baseWidth)) * 100)
+  );
+  card.style.marginLeft = `${leftPct.toFixed(2)}%`;
+  card.style.width = `${widthPct.toFixed(2)}%`;
+
+  const stop = (e: Event) => e.stopPropagation();
+  card.addEventListener("mousedown", stop);
+  card.addEventListener("mouseup", stop);
+  card.addEventListener("dblclick", stop);
+
+  if (isRewritten) {
+    const header = document.createElement("div");
+    header.className = "pdf-trans-header";
+    const meta = document.createElement("div");
+    meta.className = "pdf-trans-meta";
+    const badge = document.createElement("span");
+    badge.className = "pdf-trans-stale-badge";
+    badge.textContent = t("trans.cardRewrittenBadge");
+    meta.appendChild(badge);
+    const actions = document.createElement("div");
+    actions.className = "pdf-trans-actions";
+    const btnSync = document.createElement("button");
+    btnSync.type = "button";
+    btnSync.className = "pdf-trans-act-btn";
+    btnSync.textContent = `↻ ${t("trans.cardSyncOne")}`;
+    btnSync.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void requestAgentTranslationSync("stale_only", block.hash);
+    });
+    const btnComment = document.createElement("button");
+    btnComment.type = "button";
+    btnComment.className = "pdf-trans-act-btn";
+    btnComment.textContent = `💬 ${t("trans.cardComment")}`;
+    btnComment.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openCommentForTranslationBlock(block, btnComment);
+    });
+    const btnSrc = document.createElement("button");
+    btnSrc.type = "button";
+    btnSrc.className = "pdf-trans-act-btn";
+    btnSrc.textContent = `→ ${t("trans.cardSource")}`;
+    btnSrc.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void openEditorFile(block.file, block.startLine);
+    });
+    actions.append(btnSync, btnComment, btnSrc);
+    header.append(meta, actions);
+
+    const hint = document.createElement("div");
+    hint.className = "pdf-trans-rewritten-hint";
+    hint.textContent = `${t("trans.cardRewrittenHint")} · ${block.relFile}:L${block.startLine}`;
+    card.append(header, hint);
+    return card;
+  }
+
+  if (!expanded) {
+    const bar = document.createElement("div");
+    bar.className = "pdf-trans-collapsed-bar";
+    const lbl = document.createElement("span");
+    lbl.textContent = `▸ ${t("trans.cardExpand", { lang: state.translationTargetLang })}`;
+    bar.appendChild(lbl);
+    if (isStale) {
+      const badge = document.createElement("span");
+      badge.className = "pdf-trans-stale-badge";
+      badge.textContent = t("trans.cardStaleBadge");
+      bar.appendChild(badge);
+    }
+    card.appendChild(bar);
+    card.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.collapsedBlockIds.delete(block.id);
+      state.expandedBlockIds.add(block.id);
+      applyInterlinearToSlot(slot);
+      syncInterlinearMetrics();
+    });
+    return card;
+  }
+
+  if (isMissing) {
+    const row = document.createElement("div");
+    row.className = "pdf-trans-missing-row";
+    const hint = document.createElement("span");
+    hint.textContent = `${t("trans.cardMissingHint")} · ${block.relFile}:L${block.startLine}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pdf-trans-act-btn";
+    btn.textContent = t("trans.cardTranslateOne");
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void requestAgentTranslationSync("page", block.hash);
+    });
+    row.append(hint, btn);
+    card.appendChild(row);
+    return card;
+  }
+
+  const header = document.createElement("div");
+  header.className = "pdf-trans-header";
+
+  const meta = document.createElement("div");
+  meta.className = "pdf-trans-meta";
+  if (isStale) {
+    const badge = document.createElement("span");
+    badge.className = "pdf-trans-stale-badge";
+    badge.textContent = t("trans.cardStaleBadge");
+    meta.appendChild(badge);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "pdf-trans-actions";
+
+  const btnComment = document.createElement("button");
+  btnComment.type = "button";
+  btnComment.className = "pdf-trans-act-btn";
+  btnComment.textContent = `💬 ${t("trans.cardComment")}`;
+  btnComment.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openCommentForTranslationBlock(block, btnComment);
+  });
+
+  const btnRetrans = document.createElement("button");
+  btnRetrans.type = "button";
+  btnRetrans.className = "pdf-trans-act-btn";
+  btnRetrans.textContent = `↻ ${t("trans.cardRetranslate")}`;
+  btnRetrans.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void requestAgentTranslationSync("page", block.hash);
+  });
+
+  const btnSrc = document.createElement("button");
+  btnSrc.type = "button";
+  btnSrc.className = "pdf-trans-act-btn";
+  btnSrc.textContent = `→ ${t("trans.cardSource")}`;
+  btnSrc.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void openEditorFile(block.file, block.startLine);
+  });
+
+  const btnFold = document.createElement("button");
+  btnFold.type = "button";
+  btnFold.className = "pdf-trans-act-btn";
+  btnFold.textContent = `▾ ${t("trans.cardCollapse")}`;
+  btnFold.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.expandedBlockIds.delete(block.id);
+    state.collapsedBlockIds.add(block.id);
+    applyInterlinearToSlot(slot);
+    syncInterlinearMetrics();
+  });
+
+  actions.append(btnComment, btnRetrans, btnSrc, btnFold);
+  header.append(meta, actions);
+
+  const textEl = document.createElement("div");
+  textEl.className = "pdf-trans-text";
+  renderFormattedTranslation(textEl, block.translation || "");
+
+  card.append(header, textEl);
+  return card;
+}
+
+function buildPageCommentsForBand(
+  slot: PageSlot,
+  pageComments: QuoteRecord[],
+  yStartBp: number,
+  yEndBp: number
+): HTMLDivElement {
+  const layer = document.createElement("div");
+  layer.className = "comment-annotation-layer";
+  const baseH = Math.max(1, slot.baseHeight);
+  const frag = document.createDocumentFragment();
+  for (const c of pageComments) {
+    const firstYBp = (c.rects?.[0]?.y ?? 0.06) * baseH;
+    const isDraft = getCommentStatus(c) === "draft";
+    for (const r of c.rects ?? []) {
+      const rTopBp = r.y * baseH;
+      const rBotBp = (r.y + r.h) * baseH;
+      if (rBotBp < yStartBp || rTopBp > yEndBp) continue;
+      const div = document.createElement("div");
+      div.className = `pdf-comment-rect ${isDraft ? "is-draft" : "is-sent"}`;
+      div.dataset.commentId = c.id;
+      div.style.left = `${(r.x * 100).toFixed(3)}%`;
+      div.style.top = `${(r.y * 100).toFixed(3)}%`;
+      div.style.width = `${(r.w * 100).toFixed(3)}%`;
+      div.style.height = `${(r.h * 100).toFixed(3)}%`;
+      frag.appendChild(div);
+    }
+    if (firstYBp >= yStartBp && firstYBp < yEndBp) {
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = `pdf-comment-pin ${isDraft ? "is-draft" : "is-sent"}`;
+      pin.dataset.commentId = c.id;
+      pin.style.top = `${Math.max(1.5, Math.min(93, (firstYBp / baseH) * 100)).toFixed(3)}%`;
+      const preview = (c.comment || c.selectedText).replace(/\s+/g, " ").slice(0, 120);
+      pin.title = isDraft
+        ? t("commentCard.pinTooltipDraft", { comment: preview })
+        : t("commentCard.pinTooltipSent", { comment: preview });
+      pin.innerHTML = isDraft ? COMMENT_BUBBLE_SVG_DRAFT : COMMENT_BUBBLE_SVG_SENT;
+      const stop = (e: Event) => e.stopPropagation();
+      pin.addEventListener("mousedown", stop);
+      pin.addEventListener("mouseup", stop);
+      pin.addEventListener("dblclick", stop);
+      pin.addEventListener("click", (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const pinRect = pin.getBoundingClientRect();
+        openCommentCard([c.id], pinRect.left, pinRect.top + pinRect.height / 2);
+      });
+      frag.appendChild(pin);
+    }
+  }
+  layer.appendChild(frag);
+  return layer;
+}
+
+function applyInterlinearToSlot(slot: PageSlot) {
+  if (!state.translationVisible || state.isPdfZooming || slot.renderedScale <= 0) {
+    clearInterlinearOnSlot(slot);
+    return;
+  }
+
+  const pageBlocks = state.translationBlocks
+    .filter((b) => b.page === slot.pageNum && b.cutBp !== undefined)
+    .sort((a, b) => (a.cutBp ?? 0) - (b.cutBp ?? 0));
+  if (pageBlocks.length === 0) {
+    clearInterlinearOnSlot(slot);
+    return;
+  }
+
+  const layout = state.translationPageLayouts.get(slot.pageNum);
+  const scale = state.currentScale;
+
+  // Two-column fallback: keep uncut page, attach edge pills + collapsible footer
+  if (layout?.columns === 2) {
+    clearInterlinearOnSlot(slot);
+    for (const block of pageBlocks) {
+      if (!block.startBp) continue;
+      const pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = `pdf-twocol-pin ${block.status === "stale" ? "is-stale" : ""}`;
+      pin.textContent = t("trans.toggleLabel");
+      pin.style.top = `${Math.max(1, Math.min(94, (block.startBp / Math.max(1, slot.baseHeight)) * 100)).toFixed(2)}%`;
+      const isLeft = ((block.leftBp ?? 0) + (block.rightBp ?? 0)) / 2 < slot.baseWidth / 2;
+      pin.style.left = isLeft ? "4px" : "";
+      pin.style.right = isLeft ? "" : "4px";
+      const stop = (e: Event) => e.stopPropagation();
+      pin.addEventListener("mousedown", stop);
+      pin.addEventListener("mouseup", stop);
+      pin.addEventListener("dblclick", stop);
+      pin.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const r = pin.getBoundingClientRect();
+        el.transFloatingCard.replaceChildren(createTranslationBlockElement(block, slot));
+        el.transFloatingCard.classList.remove("hidden");
+        positionFixedElement(el.transFloatingCard, r.left + r.width / 2, r.top);
+      });
+      slot.commentLayer.appendChild(pin);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "pdf-twocol-footer";
+    const fh = document.createElement("div");
+    fh.className = "pdf-twocol-footer-header";
+    fh.textContent = t("trans.twoColFooterTitle", { count: pageBlocks.length });
+    const list = document.createElement("div");
+    for (const block of pageBlocks) {
+      const card = createTranslationBlockElement(block, slot);
+      card.style.marginLeft = "0";
+      card.style.width = "100%";
+      list.appendChild(card);
+    }
+    fh.addEventListener("click", (e) => {
+      e.stopPropagation();
+      list.classList.toggle("hidden");
+      syncInterlinearMetrics();
+    });
+    footer.append(fh, list);
+    slot.wrapper.appendChild(footer);
+    slot.wrapper.style.height = "auto";
+    return;
+  }
+
+  // Single-column interlinear slicing: read span midpoints BEFORE adding .has-interlinear
+  if (slot.canvas.width <= 0 || slot.canvas.height <= 0) {
+    clearInterlinearOnSlot(slot);
+    return;
+  }
+  const wasInterlinear = slot.wrapper.classList.contains("has-interlinear");
+  if (wasInterlinear) {
+    slot.wrapper.classList.remove("has-interlinear");
+  }
+
+  const wrapRect = slot.wrapper.getBoundingClientRect();
+  const baseH = slot.baseHeight;
+  const spanItems: Array<{ node: Node; midBp: number }> = [];
+  if (wrapRect.height > 1) {
+    for (const child of Array.from(slot.textLayerDiv.childNodes)) {
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const elNode = child as HTMLElement;
+      if (elNode.classList.contains("endOfContent")) continue;
+      const r = elNode.getBoundingClientRect();
+      if (r.height < 0.5) continue;
+      const midBp = ((r.top + r.height / 2 - wrapRect.top) / wrapRect.height) * baseH;
+      spanItems.push({ node: elNode, midBp });
+    }
+  }
+
+  // Group blocks whose cutBp are within 4bp into clean horizontal cuts
+  const cuts: Array<{ cutBp: number; blocks: TranslatedBlockView[] }> = [];
+  for (const b of pageBlocks) {
+    const rawCut = Math.max(12, Math.min(baseH - 4, b.cutBp ?? b.bottomBp ?? 0));
+    const prev = cuts[cuts.length - 1];
+    if (prev && Math.abs(rawCut - prev.cutBp) < 4) {
+      prev.blocks.push(b);
+      prev.cutBp = Math.max(prev.cutBp, rawCut);
+    } else {
+      cuts.push({ cutBp: rawCut, blocks: [b] });
+    }
+  }
+
+  const pageComments = state.quotes.filter((q) => q.status !== "resolved" && q.page === slot.pageNum);
+  const pxPerBpY = slot.canvas.height / Math.max(1, baseH);
+  const fullCanvasW = slot.canvas.width;
+  const hostFrag = document.createDocumentFragment();
+
+  const segments: Array<{ y0: number; y1: number; afterBlocks: TranslatedBlockView[] }> = [];
+  let cursorY = 0;
+  for (const cut of cuts) {
+    if (cut.cutBp > cursorY + 1) {
+      segments.push({ y0: cursorY, y1: cut.cutBp, afterBlocks: cut.blocks });
+      cursorY = cut.cutBp;
+    } else if (segments.length > 0) {
+      segments[segments.length - 1].afterBlocks.push(...cut.blocks);
+    }
+  }
+  if (cursorY < baseH - 1) {
+    segments.push({ y0: cursorY, y1: baseH, afterBlocks: [] });
+  }
+
+  for (const seg of segments) {
+    const bandHpx = Math.max(1, (seg.y1 - seg.y0) * scale);
+    const band = document.createElement("div");
+    band.className = "pdf-slice-band";
+    band.dataset.yStartBp = String(seg.y0);
+    band.dataset.yEndBp = String(seg.y1);
+    band.style.height = `${bandHpx.toFixed(2)}px`;
+
+    const sy = Math.max(0, Math.floor(seg.y0 * pxPerBpY));
+    const sh = Math.max(1, Math.min(slot.canvas.height - sy, Math.ceil((seg.y1 - seg.y0) * pxPerBpY)));
+    const sliceCanvas = document.createElement("canvas");
+    sliceCanvas.className = "pdf-slice-canvas";
+    sliceCanvas.width = fullCanvasW;
+    sliceCanvas.height = sh;
+    const sCtx = sliceCanvas.getContext("2d", { alpha: false });
+    if (sCtx) {
+      sCtx.fillStyle = "#ffffff";
+      sCtx.fillRect(0, 0, fullCanvasW, sh);
+      sCtx.drawImage(slot.canvas, 0, sy, fullCanvasW, sh, 0, 0, fullCanvasW, sh);
+    }
+    band.appendChild(sliceCanvas);
+
+    const overlay = document.createElement("div");
+    overlay.className = "pdf-slice-overlay";
+    overlay.style.top = `${(-seg.y0 * scale).toFixed(2)}px`;
+    overlay.style.height = `${(baseH * scale).toFixed(2)}px`;
+
+    // Clone textLayer spans belonging to this band
+    const tlClone = document.createElement("div");
+    tlClone.className = "textLayer";
+    tlClone.style.setProperty("--scale-factor", String(scale));
+    for (const item of spanItems) {
+      if (item.midBp >= seg.y0 && item.midBp < seg.y1) {
+        tlClone.appendChild(item.node.cloneNode(true));
+      }
+    }
+    overlay.appendChild(tlClone);
+
+    if (pageComments.length > 0) {
+      overlay.appendChild(buildPageCommentsForBand(slot, pageComments, seg.y0, seg.y1));
+    }
+
+    band.appendChild(overlay);
+    hostFrag.appendChild(band);
+
+    for (const b of seg.afterBlocks) {
+      hostFrag.appendChild(createTranslationBlockElement(b, slot));
+    }
+  }
+
+  slot.interlinearHost.replaceChildren(hostFrag);
+  slot.wrapper.classList.add("has-interlinear");
+  slot.wrapper.style.height = "auto";
+}
+
+function applyInterlinearToAllRenderedPages() {
+  if (!state.pageSlots.length) return;
+  for (const slot of state.pageSlots) {
+    if (!state.translationVisible) {
+      if (slot.wrapper.classList.contains("has-interlinear") || slot.interlinearHost.childElementCount > 0) {
+        clearInterlinearOnSlot(slot);
+      }
+    } else if (slot.renderedScale > 0 && !state.isPdfZooming) {
+      applyInterlinearToSlot(slot);
+    }
+  }
+  syncInterlinearMetrics();
+}
+
+function updateTranslationControlsUI() {
+  el.btnTransToggle.classList.toggle("is-active", state.translationVisible);
+  el.btnTransToggle.setAttribute("aria-pressed", String(state.translationVisible));
+
+  const { total, synced, stale, missing } = state.translationSummary;
+  const pageBlocks = state.translationBlocks.filter(
+    (b) => (b.page === state.currentPage || b.startPage === state.currentPage) && b.status !== "synced"
+  );
+  const fileBlocks = state.translationBlocks.filter(
+    (b) => state.activeFile && b.file === state.activeFile && b.status !== "synced"
+  );
+
+  if (total > 0 && (state.translationVisible || synced > 0 || stale > 0)) {
+    el.btnTransSync.classList.remove("hidden", "has-pending", "is-synced", "is-progress");
+    if (stale > 0) {
+      el.btnTransSync.classList.add("has-pending");
+      el.btnTransSync.textContent = t("trans.syncPending", { count: stale });
+    } else if (missing > 0 && synced > 0) {
+      el.btnTransSync.classList.add("is-progress");
+      el.btnTransSync.textContent = t("trans.syncProgress", { synced, total });
+    } else if (missing > 0 && state.translationVisible) {
+      el.btnTransSync.classList.add("has-pending");
+      el.btnTransSync.textContent = t("trans.syncProgress", { synced: 0, total });
+    } else {
+      el.btnTransSync.classList.add("is-synced");
+      el.btnTransSync.textContent = t("trans.syncSynced");
+    }
+  } else {
+    el.btnTransSync.classList.add("hidden");
+  }
+
+  // Update popover controls
+  el.transLangInput.value = state.translationTargetLang;
+  for (const chip of Array.from(el.transLangPresets.querySelectorAll(".trans-preset-chip")) as HTMLButtonElement[]) {
+    chip.classList.toggle("active", chip.dataset.lang === state.translationTargetLang);
+  }
+  el.btnTransModeExpanded.classList.toggle("active", state.translationDisplayMode === "expanded");
+  el.btnTransModeCollapsed.classList.toggle("active", state.translationDisplayMode === "collapsed");
+
+  el.transSyncStats.textContent = t("trans.syncStats", { synced, stale, missing });
+  el.btnSyncStale.classList.toggle("hidden", stale === 0);
+  el.btnSyncStale.textContent = t("trans.syncStaleOnly", { count: stale });
+  el.btnSyncPage.textContent = t("trans.syncCurrentPage", {
+    page: state.currentPage,
+    count: pageBlocks.length,
+  });
+  el.btnSyncPage.disabled = pageBlocks.length === 0;
+  el.btnSyncFile.textContent = t("trans.syncCurrentFile", { count: fileBlocks.length });
+  el.btnSyncFile.disabled = fileBlocks.length === 0;
+  el.btnSyncAll.textContent = t("trans.syncAll", { count: stale + missing });
+  el.btnSyncAll.disabled = stale + missing === 0;
+  const promoteAll = stale === 0 && missing > 0;
+  el.btnSyncAll.className = `${promoteAll ? "primary-btn" : "ghost-btn"} small trans-sync-action`;
+}
+
+function applyTranslationState(res: TranslationStateResponse) {
+  state.translationTargetLang = res.targetLanguage || state.translationTargetLang;
+  state.translationDisplayMode = res.displayMode || "expanded";
+  state.translationRevision = res.revision || 0;
+  state.translationSummary = res.summary;
+  state.translationBlocks = res.blocks || [];
+  state.translationPageLayouts = new Map((res.pageLayouts || []).map((p) => [p.page, p]));
+  updateTranslationControlsUI();
+  applyInterlinearToAllRenderedPages();
+}
+
+async function loadTranslationsFromServer(hydrateVisibility = false) {
+  if (!state.rootFile || state.translationFetchInFlight) return;
+  state.translationFetchInFlight = true;
+  try {
+    const res = await callTool<TranslationStateResponse>("app_get_translations", {
+      root_file: state.rootFile,
+      pdf_path: state.pdfPath ?? undefined,
+    });
+    if (hydrateVisibility) {
+      state.translationVisible = Boolean(res.enabled);
+    }
+    applyTranslationState(res);
+  } catch {
+    // non-fatal
+  } finally {
+    state.translationFetchInFlight = false;
+  }
+}
+
+async function persistTranslationPrefs(prefs: {
+  targetLanguage?: string;
+  enabled?: boolean;
+  displayMode?: "expanded" | "collapsed";
+}) {
+  if (!state.rootFile) return;
+  try {
+    const res = await callTool<TranslationStateResponse>("app_set_translation_prefs", {
+      root_file: state.rootFile,
+      pdf_path: state.pdfPath ?? undefined,
+      target_language: prefs.targetLanguage,
+      enabled: prefs.enabled,
+      display_mode: prefs.displayMode,
+    });
+    applyTranslationState(res);
+  } catch {
+    // non-fatal
+  }
+}
+
+async function toggleTranslationVisible() {
+  state.translationVisible = !state.translationVisible;
+  if (state.translationVisible && state.rootFile && !state.synctexExists) {
+    showToast(t("trans.needSynctexHint"), 2600);
+  }
+  updateTranslationControlsUI();
+  if (state.translationVisible && state.translationBlocks.length === 0) {
+    await loadTranslationsFromServer(false);
+  } else {
+    applyInterlinearToAllRenderedPages();
+  }
+  void persistTranslationPrefs({ enabled: state.translationVisible });
+}
+
+async function requestAgentTranslationSync(
+  scope: "stale_only" | "page" | "file" | "all",
+  blockHash?: string
+) {
+  if (!state.rootFile || !state.canSendMessage) return;
+  const lang = state.translationTargetLang;
+  const args: Record<string, unknown> = {
+    tex_file: state.rootFile,
+    target_language: lang,
+    scope,
+  };
+  if (blockHash) args.block_hash = blockHash;
+  else if (scope === "page") args.page = state.currentPage;
+  else if (scope === "file" && state.activeFile) args.active_file = state.activeFile;
+  else if (scope === "all") args.limit = 25;
+
+  const prompt = blockHash
+    ? `请调用 latex_get_translation_tasks(${JSON.stringify(args)}) 拉取该段落，忠实翻译为${lang}（保留 $...$ 公式与术语一致性），再调用 latex_save_translations 写回缓存。仅处理返回的这 1 段，无需读取整篇文件。`
+    : scope === "all"
+    ? `请执行全文增量翻译（目标语言：${lang}，已缓存未改动段自动跳过、0 Token 消耗）：循环调用 latex_get_translation_tasks(${JSON.stringify(args)})，每批忠实翻译后立即调用 latex_save_translations 写回缓存（保留 $...$ 公式与术语一致性），直到 remainingPending 为 0。`
+    : `请调用 latex_get_translation_tasks(${JSON.stringify(args)}) 仅拉取未译/已改段落（已缓存段不会返回，以节省 token），逐段忠实翻译为${lang}（保留 $...$ 公式与术语），然后调用 latex_save_translations 批量写回缓存。`;
+
+  el.transPopover.classList.add("hidden");
+  try {
+    await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
+    showToast(scope === "all" && !blockHash ? t("trans.sentFullSyncToast") : t("trans.sentSyncToast"), 2400);
+  } catch (err) {
+    showToast(t("toast.sendFailed", { err: err instanceof Error ? err.message : String(err) }), 3000);
+  }
 }
 
 function syncEditorCommentMarkers() {
@@ -3098,6 +3973,7 @@ async function applyStudioPayload(payload: StudioPayload) {
     state.quotes = normalizeLoadedComments(payload.quotes);
     syncAllCommentViews();
   }
+  void loadTranslationsFromServer(rootChanged);
 
   updateProjectChipLabel();
   populateFileSelect();
@@ -3410,6 +4286,60 @@ function wireEvents() {
     }
   });
 
+  // Inline PDF translation controls & token-saving sync popover
+  el.btnTransToggle.addEventListener("click", () => void toggleTranslationVisible());
+  el.btnTransSync.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.translationSummary.stale > 0) {
+      void requestAgentTranslationSync("stale_only");
+    } else {
+      updateTranslationControlsUI();
+      el.transPopover.classList.toggle("hidden");
+    }
+  });
+  el.btnTransMenu.addEventListener("click", (e) => {
+    e.stopPropagation();
+    updateTranslationControlsUI();
+    el.transPopover.classList.toggle("hidden");
+  });
+  for (const chip of Array.from(el.transLangPresets.querySelectorAll(".trans-preset-chip")) as HTMLButtonElement[]) {
+    chip.addEventListener("click", () => {
+      const lang = chip.dataset.lang;
+      if (!lang) return;
+      state.translationTargetLang = lang;
+      el.transLangInput.value = lang;
+      void persistTranslationPrefs({ targetLanguage: lang });
+      showToast(t("trans.savedLangToast", { lang }), 1600);
+    });
+  }
+  el.btnTransApplyLang.addEventListener("click", () => {
+    const lang = el.transLangInput.value.trim();
+    if (!lang) return;
+    state.translationTargetLang = lang;
+    void persistTranslationPrefs({ targetLanguage: lang });
+    showToast(t("trans.savedLangToast", { lang }), 1600);
+  });
+  el.transLangInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el.btnTransApplyLang.click();
+    }
+  });
+  el.btnTransModeExpanded.addEventListener("click", () => {
+    state.translationDisplayMode = "expanded";
+    state.collapsedBlockIds.clear();
+    void persistTranslationPrefs({ displayMode: "expanded" });
+  });
+  el.btnTransModeCollapsed.addEventListener("click", () => {
+    state.translationDisplayMode = "collapsed";
+    state.expandedBlockIds.clear();
+    void persistTranslationPrefs({ displayMode: "collapsed" });
+  });
+  el.btnSyncStale.addEventListener("click", () => void requestAgentTranslationSync("stale_only"));
+  el.btnSyncPage.addEventListener("click", () => void requestAgentTranslationSync("page"));
+  el.btnSyncFile.addEventListener("click", () => void requestAgentTranslationSync("file"));
+  el.btnSyncAll.addEventListener("click", () => void requestAgentTranslationSync("all"));
+
   // PDF Zoom controls
   el.btnZoomIn.addEventListener("click", () => zoomPdfByFactor(1.15, true));
   el.btnZoomOut.addEventListener("click", () => zoomPdfByFactor(1 / 1.15, true));
@@ -3533,10 +4463,19 @@ function wireEvents() {
     e: MouseEvent
   ): { page: number; pdfX: number; pdfY: number } | null => {
     const target = e.target as HTMLElement | null;
+    if (target?.closest(".pdf-trans-block") || target?.closest(".pdf-twocol-footer")) return null;
     const wrapper = target?.closest(".pdf-page-wrapper") as HTMLDivElement | null;
     if (!wrapper) return null;
     const page = Number(wrapper.dataset.page) || 1;
     const scale = Number(wrapper.dataset.scale || state.currentScale);
+    const band = target?.closest(".pdf-slice-band") as HTMLDivElement | null;
+    if (band) {
+      const bandRect = band.getBoundingClientRect();
+      const yStartBp = Number(band.dataset.yStartBp || 0);
+      const pdfX = Math.max(0, (e.clientX - bandRect.left) / scale);
+      const pdfY = Math.max(0, yStartBp + (e.clientY - bandRect.top) / scale);
+      return { page, pdfX, pdfY };
+    }
     const wrapRect = wrapper.getBoundingClientRect();
     const pdfX = Math.max(0, (e.clientX - wrapRect.left) / scale);
     const pdfY = Math.max(0, (e.clientY - wrapRect.top) / scale);
@@ -3579,17 +4518,24 @@ function wireEvents() {
           : range.commonAncestorContainer.parentElement;
       const wrapper = containerNode?.closest(".pdf-page-wrapper") as HTMLDivElement | null;
       if (!wrapper) return;
+      if (containerNode?.closest(".pdf-trans-block") || containerNode?.closest(".pdf-twocol-footer")) {
+        return;
+      }
 
       const page = Number(wrapper.dataset.page) || 1;
       const scale = Number(wrapper.dataset.scale || state.currentScale);
       const rect = range.getBoundingClientRect();
+      const band = containerNode?.closest(".pdf-slice-band") as HTMLDivElement | null;
       const wrapRect = wrapper.getBoundingClientRect();
       const rects = captureNormalizedSelectionRects(range, wrapper);
-      const pdfX = Math.max(0, (rect.left - wrapRect.left) / scale);
-      const pdfY = Math.max(
-        0,
-        (rect.top + Math.min(rect.height, 24) / 2 - wrapRect.top) / scale
-      );
+      const pdfX = Math.max(0, (rect.left - (band ? band.getBoundingClientRect().left : wrapRect.left)) / scale);
+      const pdfY = band
+        ? Math.max(
+            0,
+            Number(band.dataset.yStartBp || 0) +
+              (rect.top + Math.min(rect.height, 24) / 2 - band.getBoundingClientRect().top) / scale
+          )
+        : Math.max(0, (rect.top + Math.min(rect.height, 24) / 2 - wrapRect.top) / scale);
 
       const token = ++state.selectionToken;
       const pending: PendingSelection = {
@@ -3804,6 +4750,21 @@ function wireEvents() {
     ) {
       el.shortcutsPopover.classList.add("hidden");
     }
+    if (
+      !el.transPopover.classList.contains("hidden") &&
+      !el.transPopover.contains(tNode) &&
+      !el.btnTransMenu.contains(tNode) &&
+      !el.btnTransSync.contains(tNode)
+    ) {
+      el.transPopover.classList.add("hidden");
+    }
+    if (
+      !el.transFloatingCard.classList.contains("hidden") &&
+      !el.transFloatingCard.contains(tNode) &&
+      !tNode.closest(".pdf-twocol-pin")
+    ) {
+      el.transFloatingCard.classList.add("hidden");
+    }
   });
 
   // Strict per-OS modifier cursor feedback, zoom/sidebar shortcuts & Escape
@@ -3819,9 +4780,16 @@ function wireEvents() {
       el.commentsDrawer.classList.add("hidden");
       el.treeViewMenu.classList.add("hidden");
       el.shortcutsPopover.classList.add("hidden");
+      el.transPopover.classList.add("hidden");
+      el.transFloatingCard.classList.add("hidden");
       return;
     }
     if (isPrimaryMod(e) && !e.altKey) {
+      if (e.shiftKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        void toggleTranslationVisible();
+        return;
+      }
       if (e.key === "=" || e.key === "+") {
         e.preventDefault();
         if (state.lastActivePane === "tex") {
@@ -3898,6 +4866,7 @@ function startPolling() {
         pdfMtimeMs: number | null;
         pdfExists: boolean;
         synctexExists: boolean;
+        translationRevision?: number;
       }>("app_poll_state", {
         root_file: state.rootFile,
         active_file: state.activeFile,
@@ -3912,6 +4881,7 @@ function startPolling() {
         Math.abs(poll.activeFileMtimeMs - state.activeFileMtimeMs) > 10
       ) {
         await openEditorFile(state.activeFile, null, true);
+        void loadTranslationsFromServer(false);
       }
 
       if (
@@ -3921,7 +4891,14 @@ function startPolling() {
         state.pdfMtimeMs !== null &&
         Math.abs(poll.pdfMtimeMs - state.pdfMtimeMs) > 10
       ) {
+        await loadTranslationsFromServer(false);
         await loadPdfFromServer(state.pdfPath, true);
+      } else if (
+        typeof poll.translationRevision === "number" &&
+        poll.translationRevision > 0 &&
+        poll.translationRevision !== state.translationRevision
+      ) {
+        await loadTranslationsFromServer(false);
       }
     } catch {
       // ignore transient poll errors
