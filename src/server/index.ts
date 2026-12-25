@@ -22,7 +22,7 @@ import {
   type TexEngine,
   type WorkspaceTreeNode,
 } from "./tex_engine.js";
-import { synctexForward, synctexReverse } from "./synctex.js";
+import { resolveSynctexPath, synctexForward, synctexReverse } from "./synctex.js";
 import {
   buildTranslationState,
   getStaleTranslationHint,
@@ -262,7 +262,6 @@ function buildStudioPayload(options: {
   const rootDir = path.dirname(rootFile);
   const stem = path.basename(rootFile, path.extname(rootFile));
   const pdfPath = path.join(rootDir, `${stem}.pdf`);
-  const synctexPath = path.join(rootDir, `${stem}.synctex.gz`);
   const projectFiles = discoverProjectFiles(rootFile);
   const activeStat = options.activeFile ? statSafe(options.activeFile) : null;
   const activeFile =
@@ -288,7 +287,7 @@ function buildStudioPayload(options: {
     pdfExists,
     pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
     pdfSize: pdfStat ? pdfStat.size : null,
-    synctexExists: statSafe(synctexPath) !== null,
+    synctexExists: resolveSynctexPath(pdfPath) !== null,
     compileResult: options.compileResult ?? null,
     quotes: updatedState.quotesByRoot[rootFile] ?? [],
   };
@@ -599,6 +598,9 @@ server.registerTool(
     for (const warn of res.warnings.slice(0, 12)) {
       lines.push(`WARN  ${warn.relFile}:${warn.line ?? "?"}: ${warn.message}`);
     }
+    if (res.tectonicSuitability && !res.tectonicSuitability.suitable) {
+      lines.push(`Tectonic note: unsuitable (${res.tectonicSuitability.reasons.join("; ")})`);
+    }
     if (!res.ok && res.logTail) {
       lines.push("\n--- Build log tail ---\n" + res.logTail.slice(-2500));
     }
@@ -873,9 +875,22 @@ registerAppTool(
     const rootDir = path.dirname(absRoot);
     const stem = path.basename(absRoot, path.extname(absRoot));
     const pdfPath = path.join(rootDir, `${stem}.pdf`);
-    const synctexPath = path.join(rootDir, `${stem}.synctex.gz`);
+    const auxPath = path.join(rootDir, `${stem}.aux`);
     const activeStat = statSafe(absActive);
     const pdfStat = statSafe(pdfPath);
+    const auxStat = statSafe(auxPath);
+    let projectMaxMtimeMs: number | null = activeStat ? activeStat.mtimeMs : null;
+    try {
+      const files = discoverProjectFiles(absRoot);
+      for (const f of files) {
+        if (f.kind === "bib") continue;
+        if (projectMaxMtimeMs === null || f.mtimeMs > projectMaxMtimeMs) {
+          projectMaxMtimeMs = f.mtimeMs;
+        }
+      }
+    } catch {
+      // non-fatal
+    }
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
@@ -883,8 +898,10 @@ registerAppTool(
         pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
         pdfExists: pdfStat !== null,
         pdfSize: pdfStat ? pdfStat.size : null,
-        synctexExists: statSafe(synctexPath) !== null,
+        synctexExists: resolveSynctexPath(pdfPath) !== null,
         translationRevision: getTranslationRevisionFast(DATA_DIR, absRoot),
+        projectMaxMtimeMs,
+        auxMtimeMs: auxStat ? auxStat.mtimeMs : null,
       },
     };
   }
@@ -1097,9 +1114,9 @@ server.registerTool(
         .number()
         .int()
         .min(1)
-        .max(30)
+        .max(50)
         .optional()
-        .describe("Max paragraphs per call (default: 20 for all/file, 12 otherwise; max: 30)."),
+        .describe("Max paragraphs per call (default: 20 for all/file, 12 otherwise; max: 50)."),
     },
   },
   async (args) => {
@@ -1123,9 +1140,11 @@ server.registerTool(
     });
     const lines: string[] = [
       `Language: ${res.targetLanguage} | Scope: ${res.scope} | Progress: ${res.totalSynced}/${res.totalBlocks} | Returned: ${res.tasks.length} | Skipped cached unchanged: ${res.cachedUnchangedSkipped} | Remaining pending: ${res.remainingPending}`,
+      "Preserve $...$ math, \\ref{...}, \\eqref{...}, and \\cite{...} verbatim (live numbers are resolved dynamically from .aux).",
     ];
     for (const item of res.tasks) {
-      lines.push(`[${item.hash}] (${item.status}, ${item.kind}, ${item.loc})\n${item.text}`);
+      const envTag = item.envContext ? `, env=${item.envContext}` : "";
+      lines.push(`[${item.hash}] (${item.status}, ${item.kind}, ${item.loc}${envTag})\n${item.text}`);
     }
     return {
       content: [{ type: "text", text: lines.join("\n\n") }],
@@ -1165,11 +1184,17 @@ server.registerTool(
     const stem = path.basename(rootFile, path.extname(rootFile));
     const pdfPath = path.join(path.dirname(rootFile), `${stem}.pdf`);
     const res = saveTranslations(DATA_DIR, rootFile, pdfPath, args.target_language, args.items);
+    const msgLines = [
+      `Saved ${res.saved} translation(s) (${res.targetLanguage}). Synced: ${res.totalSynced}, Remaining stale: ${res.remainingStale}, Remaining missing: ${res.remainingMissing}.`,
+    ];
+    if (res.unmatchedHashes && res.unmatchedHashes.length > 0) {
+      msgLines.push(`Warning: ${res.unmatchedHashes.length} unmatched hash(es) did not match active blocks: ${res.unmatchedHashes.join(", ")}`);
+    }
     return {
       content: [
         {
           type: "text",
-          text: `Saved ${res.saved} translation(s) (${res.targetLanguage}). Synced: ${res.totalSynced}, Remaining stale: ${res.remainingStale}, Remaining missing: ${res.remainingMissing}.`,
+          text: msgLines.join("\n"),
         },
       ],
       structuredContent: res as unknown as Record<string, unknown>,

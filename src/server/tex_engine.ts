@@ -3,10 +3,27 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveSynctexPath } from "./synctex.js";
 
 const execFileAsync = promisify(execFile);
 
 export type TexEngine = "auto" | "xelatex" | "pdflatex" | "lualatex" | "tectonic";
+
+export interface TectonicSuitability {
+  suitable: boolean;
+  reasons: string[];
+  scannedFiles: string[];
+}
+
+export interface CompileAttempt {
+  compiler: "latexmk" | "direct" | "tectonic";
+  engine: string;
+  skipped: boolean;
+  skipReason?: string;
+  command?: string[];
+  exitCode?: number;
+  pdfExists?: boolean;
+}
 
 export interface DiagnosticItem {
   severity: "error" | "warning";
@@ -73,6 +90,8 @@ export interface CompileResult {
   errors: DiagnosticItem[];
   warnings: DiagnosticItem[];
   logTail: string;
+  attempts?: CompileAttempt[];
+  tectonicSuitability?: TectonicSuitability;
 }
 
 const ROOT_DIRECTIVE_RE = /^%\s*!TEX\s+root\s*=\s*(.+?)\s*$/i;
@@ -202,6 +221,110 @@ async function getToolVersion(tool: string, binPath: string, searchPath: string)
   }
 }
 
+const COMPLEX_TECTONIC_PACKAGES = new Set([
+  "asymptote",
+  "biblatex",
+  "glossaries",
+  "imakeidx",
+  "luacode",
+  "makeidx",
+  "minted",
+  "pythontex",
+  "shellesc",
+]);
+const COMPLEX_TECTONIC_COMMANDS: Array<[string, RegExp]> = [
+  ["\\bibliography", /\\bibliography\s*\{/],
+  ["\\addbibresource", /\\addbibresource\s*\{/],
+  ["\\makeindex", /\\makeindex\b/],
+  ["\\makeglossaries", /\\makeglossaries\b/],
+  ["\\tikzexternalize", /\\tikzexternalize\b/],
+  ["\\write18", /\\write18\b/],
+];
+
+export function findTectonicBinary(searchPath: string): string | null {
+  const envPath = process.env.CODEX_TECTONIC_PATH?.trim();
+  if (envPath && path.isAbsolute(envPath)) {
+    try {
+      fs.accessSync(envPath, fs.constants.X_OK);
+      if (fs.statSync(envPath).isFile()) {
+        return envPath;
+      }
+    } catch {
+      // fall through to PATH search
+    }
+  }
+  return whichInPath("tectonic", searchPath);
+}
+
+export function checkTectonicSuitability(rootFile: string): TectonicSuitability {
+  const absRoot = path.resolve(rootFile);
+  const rootDir = path.dirname(absRoot);
+  const reasons: string[] = [];
+  const reasonSet = new Set<string>();
+  const addReason = (r: string) => {
+    if (!reasonSet.has(r)) {
+      reasonSet.add(r);
+      reasons.push(r);
+    }
+  };
+
+  const scannedFiles: string[] = [];
+  if (!fs.existsSync(absRoot)) {
+    return { suitable: false, reasons: ["Root file does not exist"], scannedFiles };
+  }
+
+  const rootHead = readTexHeadSafe(absRoot, 16384);
+  for (const line of rootHead.split(/\r?\n/).slice(0, 25)) {
+    const m = PROGRAM_DIRECTIVE_RE.exec(line);
+    if (m) {
+      const val = m[1].trim().toLowerCase();
+      if (val.includes("pdflatex") || val.includes("xelatex") || val.includes("lualatex")) {
+        addReason(`Explicit % !TEX program = ${val}`);
+      }
+    }
+  }
+
+  const projectFiles = discoverProjectFiles(absRoot)
+    .filter((f) => f.kind !== "bib")
+    .slice(0, 40);
+  const files = projectFiles.length > 0 ? projectFiles.map((f) => f.path) : [absRoot];
+  const pkgRe = /\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/g;
+
+  for (const fPath of files) {
+    const rel = path.relative(rootDir, fPath) || path.basename(fPath);
+    scannedFiles.push(rel);
+    const raw = readTexSafe(fPath);
+    if (!raw) continue;
+    const stripped = raw
+      .split(/\r?\n/)
+      .map((line) => line.replace(/(^|[^\\])%.*$/, "$1"))
+      .join("\n");
+
+    pkgRe.lastIndex = 0;
+    let pm: RegExpExecArray | null;
+    while ((pm = pkgRe.exec(stripped)) !== null) {
+      for (const pkgRaw of pm[1].split(",")) {
+        const pkg = pkgRaw.trim().toLowerCase();
+        if (COMPLEX_TECTONIC_PACKAGES.has(pkg)) {
+          addReason(`Uses package '${pkg}' in ${rel}`);
+        }
+      }
+    }
+
+    for (const [label, re] of COMPLEX_TECTONIC_COMMANDS) {
+      if (re.test(stripped)) {
+        addReason(`Uses command '${label}' in ${rel}`);
+      }
+    }
+  }
+
+  return {
+    suitable: reasons.length === 0,
+    reasons,
+    scannedFiles,
+  };
+}
+
 export async function detectTeXEnvironment(runSmokeTest = false): Promise<TexEnvironmentInfo> {
   whichCache.clear();
   const searchPath = buildTexSearchPath(true);
@@ -224,7 +347,7 @@ export async function detectTeXEnvironment(runSmokeTest = false): Promise<TexEnv
   const tools: Record<string, ToolCheck> = {};
   await Promise.all(
     toolNames.map(async (name) => {
-      const binPath = whichInPath(name, searchPath);
+      const binPath = name === "tectonic" ? findTectonicBinary(searchPath) : whichInPath(name, searchPath);
       tools[name] = {
         path: binPath,
         version: binPath ? await getToolVersion(name, binPath, searchPath) : null,
@@ -678,15 +801,70 @@ export function parseLatexOutput(
   output: string,
   rootFile: string
 ): { errors: DiagnosticItem[]; warnings: DiagnosticItem[] } {
-  const rootDir = path.dirname(path.resolve(rootFile));
+  const absRoot = path.resolve(rootFile);
+  const rootDir = path.dirname(absRoot);
   const errors: DiagnosticItem[] = [];
   const warnings: DiagnosticItem[] = [];
   const seen = new Set<string>();
 
   const lines = output.split(/\r?\n/);
   const fileLineErrorRe = /^((?:\.?\/|\/|[A-Za-z]:\\)[^\n:]+\.tex):(\d+):\s*(.+)$/;
-  const warningLineRe = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+?)(?:\s+on input line\s+(\d+))?\.?$/;
+  const warningLineRe = /^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:\s*(.+)$/;
+  const inputLineRe = /\bon input line\s+(\d+)\b/;
   const overfullRe = /^(Overfull|Underfull)\s+\\[hv]box\s+\([^)]+\).+?lines?\s+(\d+)(?:--(\d+))?/;
+  const fileExtCheckRe = /\.(tex|cls|sty|bib|bbl|def|cfg|fd|clo|aux|out|toc)$/i;
+
+  const fileStack: Array<{ file: string; depth: number }> = [{ file: absRoot, depth: 0 }];
+  let parenDepth = 0;
+
+  const currentTexFile = (): string => {
+    for (let k = fileStack.length - 1; k >= 0; k--) {
+      if (fileStack[k].file.toLowerCase().endsWith(".tex")) {
+        return fileStack[k].file;
+      }
+    }
+    return absRoot;
+  };
+
+  const resolveLogFileCandidate = (rawToken: string): string | null => {
+    const cleaned = rawToken.trim().replace(/^["']|["']$/g, "");
+    if (!cleaned || cleaned.length > 512) return null;
+    if (!fileExtCheckRe.test(cleaned)) {
+      if (/^(\.?\/|\/|[A-Za-z]:\\)/.test(cleaned)) {
+        const withTex = path.resolve(rootDir, `${cleaned}.tex`);
+        if (fs.existsSync(withTex)) return withTex;
+      }
+      return null;
+    }
+    const candidate = path.resolve(rootDir, cleaned);
+    if (fs.existsSync(candidate)) return candidate;
+    return null;
+  };
+
+  const updateFileStack = (line: string) => {
+    // Skip lines that are clearly diagnostic messages with parentheses (e.g. Overfull \hbox (12pt too wide))
+    if (/^(Overfull|Underfull)\s+\\[hv]box\b/.test(line)) return;
+    for (let cIdx = 0; cIdx < line.length; cIdx++) {
+      const ch = line[cIdx];
+      if (ch === "(") {
+        parenDepth++;
+        const rest = line.slice(cIdx + 1);
+        const fileStart = /^(?:\.?\/|\/|[A-Za-z]:\\)[^\s()]+/.exec(rest);
+        if (fileStart) {
+          const resolved = resolveLogFileCandidate(fileStart[0]);
+          if (resolved) {
+            fileStack.push({ file: resolved, depth: parenDepth });
+            cIdx += fileStart[0].length;
+          }
+        }
+      } else if (ch === ")") {
+        while (fileStack.length > 1 && fileStack[fileStack.length - 1].depth >= parenDepth) {
+          fileStack.pop();
+        }
+        parenDepth = Math.max(0, parenDepth - 1);
+      }
+    }
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -709,11 +887,13 @@ export function parseLatexOutput(
           source: "tex",
         });
       }
+      updateFileStack(line);
       continue;
     }
 
     // 2. Classic "! Error" format
     if (line.startsWith("! ")) {
+      const activeFile = currentTexFile();
       const msg = line.slice(2).trim();
       let lineNum: number | null = null;
       for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
@@ -723,13 +903,13 @@ export function parseLatexOutput(
           break;
         }
       }
-      const key = `E:${rootFile}:${lineNum}:${msg}`;
+      const key = `E:${activeFile}:${lineNum}:${msg}`;
       if (!seen.has(key)) {
         seen.add(key);
         errors.push({
           severity: "error",
-          file: path.resolve(rootFile),
-          relFile: path.basename(rootFile),
+          file: activeFile,
+          relFile: path.relative(rootDir, activeFile) || path.basename(activeFile),
           line: lineNum,
           message: msg,
           source: "tex",
@@ -738,18 +918,50 @@ export function parseLatexOutput(
       continue;
     }
 
-    // 3. Warnings
+    // 3. Warnings (join wrapped continuation lines)
     const wm = warningLineRe.exec(line);
     if (wm) {
-      const msg = `${wm[1]}: ${wm[2].trim()}`;
-      const lineNum = wm[3] ? parseInt(wm[3], 10) : null;
-      const key = `W:${lineNum}:${msg}`;
+      const activeFile = currentTexFile();
+      const kindLabel = wm[1];
+      let fullBody = wm[2].trim();
+      let consumed = 0;
+      const pkgShort = kindLabel.startsWith("Package ")
+        ? kindLabel.slice(8).trim()
+        : kindLabel.startsWith("Class ")
+        ? kindLabel.slice(6).trim()
+        : "";
+      for (let j = i + 1; j < Math.min(i + 5, lines.length); j++) {
+        const nextLine = lines[j];
+        if (!nextLine.trim()) break;
+        if (
+          warningLineRe.test(nextLine) ||
+          fileLineErrorRe.test(nextLine) ||
+          nextLine.startsWith("! ") ||
+          overfullRe.test(nextLine)
+        ) {
+          break;
+        }
+        const isCont =
+          /^\s+/.test(nextLine) ||
+          (pkgShort && nextLine.startsWith(`(${pkgShort})`)) ||
+          /^\([A-Za-z0-9_-]+\)\s/.test(nextLine);
+        if (!isCont) break;
+        const contClean = nextLine.replace(/^\([A-Za-z0-9_-]+\)\s*/, "").trim();
+        if (contClean) fullBody += ` ${contClean}`;
+        consumed++;
+      }
+      i += consumed;
+      const lm = inputLineRe.exec(fullBody);
+      const lineNum = lm ? parseInt(lm[1], 10) : null;
+      const cleanedBody = fullBody.replace(/\.$/, "").trim();
+      const msg = `${kindLabel}: ${cleanedBody}`;
+      const key = `W:${activeFile}:${lineNum}:${msg}`;
       if (!seen.has(key) && warnings.length < 40) {
         seen.add(key);
         warnings.push({
           severity: "warning",
-          file: path.resolve(rootFile),
-          relFile: path.basename(rootFile),
+          file: activeFile,
+          relFile: path.relative(rootDir, activeFile) || path.basename(activeFile),
           line: lineNum,
           message: msg,
           source: "tex",
@@ -760,20 +972,24 @@ export function parseLatexOutput(
 
     const om = overfullRe.exec(line);
     if (om && warnings.length < 40) {
+      const activeFile = currentTexFile();
       const lineNum = parseInt(om[2], 10);
-      const key = `O:${lineNum}:${line}`;
+      const key = `O:${activeFile}:${lineNum}:${line}`;
       if (!seen.has(key)) {
         seen.add(key);
         warnings.push({
           severity: "warning",
-          file: path.resolve(rootFile),
-          relFile: path.basename(rootFile),
+          file: activeFile,
+          relFile: path.relative(rootDir, activeFile) || path.basename(activeFile),
           line: Number.isFinite(lineNum) ? lineNum : null,
           message: line.trim(),
           source: "tex",
         });
       }
+      continue;
     }
+
+    updateFileStack(line);
   }
 
   return { errors, warnings };
@@ -901,45 +1117,42 @@ export async function compileLatex(options: {
   }
 
   const pdfPath = path.join(outDir, `${stem}.pdf`);
-  const synctexPath = path.join(outDir, `${stem}.synctex.gz`);
+  const synctexGzPath = path.join(outDir, `${stem}.synctex.gz`);
+  const synctexPlainPath = path.join(outDir, `${stem}.synctex`);
   const searchPath = buildTexSearchPath();
 
+  const requestedEngine = options.engine ?? "auto";
   const resolvedEngine =
-    !options.engine || options.engine === "auto"
-      ? detectPreferredEngine(rootFile)
-      : options.engine;
+    requestedEngine === "auto" ? detectPreferredEngine(rootFile) : requestedEngine;
 
   const latexmkBin = whichInPath("latexmk", searchPath);
-  const engineBin = whichInPath(resolvedEngine, searchPath);
-  const tectonicBin = whichInPath("tectonic", searchPath);
+  const engineBin = resolvedEngine === "tectonic" ? null : whichInPath(resolvedEngine, searchPath);
+  const tectonicBin = findTectonicBinary(searchPath);
+  const attempts: CompileAttempt[] = [];
+  let tectonicSuitability: TectonicSuitability | undefined;
 
   let compiler: CompileResult["compiler"] = "none";
   let cmd: string[] = [];
 
-  if (resolvedEngine === "tectonic" && tectonicBin) {
-    compiler = "tectonic";
-    cmd = [
-      tectonicBin,
-      "-X",
-      "compile",
-      "--outdir",
-      outDir,
-      "--outfmt",
-      "pdf",
-      "--synctex",
-      "--print",
-      path.basename(rootFile),
-    ];
-  } else if (latexmkBin && resolvedEngine !== "tectonic") {
-    compiler = "latexmk";
+  const buildTectonicCmd = (bin: string): string[] => [
+    bin,
+    "-X",
+    "compile",
+    "--outdir",
+    outDir,
+    "--outfmt",
+    "pdf",
+    "--synctex",
+    "--print",
+    "--untrusted",
+    path.basename(rootFile),
+  ];
+
+  const buildLatexmkCmd = (bin: string, eng: string): string[] => {
     const engineFlag =
-      resolvedEngine === "xelatex"
-        ? "-xelatex"
-        : resolvedEngine === "lualatex"
-        ? "-lualatex"
-        : "-pdf";
-    cmd = [
-      latexmkBin,
+      eng === "xelatex" ? "-xelatex" : eng === "lualatex" ? "-lualatex" : "-pdf";
+    const c = [
+      bin,
       "-norc",
       engineFlag,
       "-file-line-error",
@@ -948,36 +1161,57 @@ export async function compileLatex(options: {
       "-synctex=1",
     ];
     if (outDir !== rootDir) {
-      cmd.push(`-outdir=${outDir}`);
+      c.push(`-outdir=${outDir}`);
     }
-    cmd.push(path.basename(rootFile));
-  } else if (engineBin && resolvedEngine !== "tectonic") {
-    compiler = "direct";
-    cmd = [
-      engineBin,
+    c.push(path.basename(rootFile));
+    return c;
+  };
+
+  const buildDirectCmd = (bin: string): string[] => {
+    const c = [
+      bin,
       "-file-line-error",
       "-interaction=nonstopmode",
       "-halt-on-error",
       "-synctex=1",
     ];
     if (outDir !== rootDir) {
-      cmd.push(`-output-directory=${outDir}`);
+      c.push(`-output-directory=${outDir}`);
     }
-    cmd.push(path.basename(rootFile));
-  } else if (tectonicBin) {
+    c.push(path.basename(rootFile));
+    return c;
+  };
+
+  if (resolvedEngine === "tectonic" && tectonicBin) {
+    tectonicSuitability = checkTectonicSuitability(rootFile);
     compiler = "tectonic";
-    cmd = [
-      tectonicBin,
-      "-X",
-      "compile",
-      "--outdir",
-      outDir,
-      "--outfmt",
-      "pdf",
-      "--synctex",
-      "--print",
-      path.basename(rootFile),
-    ];
+    cmd = buildTectonicCmd(tectonicBin);
+  } else if (latexmkBin && engineBin && resolvedEngine !== "tectonic") {
+    compiler = "latexmk";
+    cmd = buildLatexmkCmd(latexmkBin, resolvedEngine);
+    if (requestedEngine === "auto" && tectonicBin) {
+      attempts.push({
+        compiler: "tectonic",
+        engine: "tectonic",
+        skipped: true,
+        skipReason: "TeX Live was attempted",
+      });
+    }
+  } else if (engineBin && resolvedEngine !== "tectonic") {
+    compiler = "direct";
+    cmd = buildDirectCmd(engineBin);
+    if (requestedEngine === "auto" && tectonicBin) {
+      attempts.push({
+        compiler: "tectonic",
+        engine: "tectonic",
+        skipped: true,
+        skipReason: "TeX Live was attempted",
+      });
+    }
+  } else if (tectonicBin) {
+    tectonicSuitability = checkTectonicSuitability(rootFile);
+    compiler = "tectonic";
+    cmd = buildTectonicCmd(tectonicBin);
   }
 
   if (compiler === "none") {
@@ -989,7 +1223,7 @@ export async function compileLatex(options: {
       pdfExists: fs.existsSync(pdfPath),
       pdfMtimeMs: fs.existsSync(pdfPath) ? fs.statSync(pdfPath).mtimeMs : null,
       pdfSize: fs.existsSync(pdfPath) ? fs.statSync(pdfPath).size : null,
-      synctexExists: fs.existsSync(synctexPath),
+      synctexExists: resolveSynctexPath(pdfPath) !== null,
       compiler: "none",
       engine: resolvedEngine,
       command: [],
@@ -1007,32 +1241,62 @@ export async function compileLatex(options: {
       ],
       warnings: [],
       logTail: "",
+      attempts,
+      tectonicSuitability,
     };
   }
 
   // Backup existing good PDF & synctex so preview stays alive if compilation fails!
   const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), "latex-studio-bak-"));
   const hadPdf = fs.existsSync(pdfPath);
-  const hadSync = fs.existsSync(synctexPath);
+  const hadSyncGz = fs.existsSync(synctexGzPath);
+  const hadSyncPlain = fs.existsSync(synctexPlainPath);
   const backupPdf = path.join(backupDir, "prev.pdf");
-  const backupSync = path.join(backupDir, "prev.synctex.gz");
+  const backupSyncGz = path.join(backupDir, "prev.synctex.gz");
+  const backupSyncPlain = path.join(backupDir, "prev.synctex");
   try {
     if (hadPdf) fs.copyFileSync(pdfPath, backupPdf);
-    if (hadSync) fs.copyFileSync(synctexPath, backupSync);
+    if (hadSyncGz) fs.copyFileSync(synctexGzPath, backupSyncGz);
+    if (hadSyncPlain) fs.copyFileSync(synctexPlainPath, backupSyncPlain);
 
-    const { exitCode, output } = await runCommandStreaming(
+    const runEnv: NodeJS.ProcessEnv =
+      compiler === "tectonic"
+        ? { ...process.env, PATH: searchPath, TECTONIC_UNTRUSTED_MODE: "1" }
+        : { ...process.env, PATH: searchPath };
+
+    let { exitCode, output } = await runCommandStreaming(
       cmd[0],
       cmd.slice(1),
       rootDir,
-      { ...process.env, PATH: searchPath }
+      runEnv
     );
 
+    if (
+      compiler === "direct" &&
+      exitCode === 0 &&
+      /Rerun to get cross-references right|Label\(s\) may have changed|Please rerun/i.test(output)
+    ) {
+      const pass2 = await runCommandStreaming(cmd[0], cmd.slice(1), rootDir, runEnv);
+      exitCode = pass2.exitCode;
+      output = `${output}\n--- [LaTeX Studio] Auto second pass ---\n${pass2.output}`;
+    }
+
     const succeeded = exitCode === 0 && fs.existsSync(pdfPath);
+    attempts.unshift({
+      compiler,
+      engine: compiler === "tectonic" ? "tectonic" : resolvedEngine,
+      skipped: false,
+      command: cmd,
+      exitCode,
+      pdfExists: succeeded,
+    });
+
     let preservedPreviousPdf = false;
     if (!succeeded && hadPdf) {
       try {
         fs.copyFileSync(backupPdf, pdfPath);
-        if (hadSync) fs.copyFileSync(backupSync, synctexPath);
+        if (hadSyncGz) fs.copyFileSync(backupSyncGz, synctexGzPath);
+        if (hadSyncPlain) fs.copyFileSync(backupSyncPlain, synctexPlainPath);
         preservedPreviousPdf = true;
       } catch {
         // ignore restore error
@@ -1068,15 +1332,17 @@ export async function compileLatex(options: {
       pdfExists,
       pdfMtimeMs: pdfStat ? pdfStat.mtimeMs : null,
       pdfSize: pdfStat ? pdfStat.size : null,
-      synctexExists: fs.existsSync(synctexPath),
+      synctexExists: resolveSynctexPath(pdfPath) !== null,
       compiler,
-      engine: resolvedEngine,
+      engine: compiler === "tectonic" ? "tectonic" : resolvedEngine,
       command: cmd,
       exitCode,
       durationMs: Date.now() - start,
       errors: parsed.errors,
       warnings,
       logTail: output.slice(-8000),
+      attempts,
+      tectonicSuitability,
     };
   } finally {
     fs.rmSync(backupDir, { recursive: true, force: true });

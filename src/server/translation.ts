@@ -19,6 +19,8 @@ export interface TexParagraphBlock {
   kind: BlockKind;
   sourceTex: string;
   hash: string;
+  envContext?: string;
+  fallbackSyncLine?: number;
   page?: number;
   startPage?: number;
   cutBp?: number;
@@ -58,6 +60,9 @@ export interface TranslationStateResponse {
   summary: TranslationSummary;
   blocks: TranslatedBlockView[];
   pageLayouts: SerializedPageLayout[];
+  labelMap?: Record<string, string>;
+  citeMap?: Record<string, string>;
+  macros?: Record<string, string>;
 }
 
 export interface TranslationTaskItem {
@@ -65,6 +70,7 @@ export interface TranslationTaskItem {
   loc: string;
   kind: BlockKind;
   status: BlockSyncStatus;
+  envContext?: string;
   text: string;
 }
 
@@ -221,6 +227,267 @@ function extractBalancedBrace(text: string, openBraceIdx: number): { content: st
   return null;
 }
 
+function skipBalancedBracket(text: string, openIdx: number): number {
+  if (openIdx < 0 || text[openIdx] !== "[") return openIdx;
+  let depth = 0;
+  let braceDepth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (braceDepth === 0) {
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+  }
+  return openIdx;
+}
+
+function extractBalancedBraceAcrossLines(
+  lines: string[],
+  startLineIdx: number,
+  endIdx: number,
+  startCol: number,
+  maxLookahead = 20
+): { content: string; endLineIdx: number; endCol: number } | null {
+  const limit = Math.min(endIdx, startLineIdx + maxLookahead);
+  const sliced: string[] = [];
+  for (let li = startLineIdx; li < limit; li++) {
+    sliced.push(stripTexComment(lines[li]));
+  }
+  const combined = sliced.join("\n");
+  if (combined[startCol] !== "{") return null;
+  const bal = extractBalancedBrace(combined, startCol);
+  if (!bal) return null;
+  const prefix = combined.slice(0, bal.endIdx + 1);
+  const lineBreaks = prefix.split("\n");
+  const endLineIdx = startLineIdx + lineBreaks.length - 1;
+  const endCol = lineBreaks[lineBreaks.length - 1].length;
+  return { content: bal.content, endLineIdx, endCol };
+}
+
+function cleanAuxNumber(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith("{") && s.endsWith("}")) {
+    const bal = extractBalancedBrace(s, 0);
+    if (bal && bal.endIdx === s.length - 1) {
+      s = bal.content.trim();
+    } else {
+      break;
+    }
+  }
+  s = s
+    .replace(/\\protect\b\s*/g, "")
+    .replace(/\\relax\b\s*/g, "")
+    .replace(/\\hbox\s*\{([^}]*)\}/g, "$1")
+    .replace(/\\@firstoftwo\s*\{([^}]*)\}\s*\{[^}]*\}/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s;
+}
+
+export function parseAuxReferences(
+  rootFile: string,
+  pdfPath?: string | null
+): { labelMap: Record<string, string>; citeMap: Record<string, string> } {
+  const absRoot = path.resolve(rootFile);
+  const rootDir = path.dirname(absRoot);
+  const stem = path.basename(absRoot, path.extname(absRoot));
+  const candidates: string[] = [path.join(rootDir, `${stem}.aux`)];
+  if (pdfPath) {
+    const pdfDir = path.dirname(path.resolve(pdfPath));
+    const altAux = path.join(pdfDir, `${stem}.aux`);
+    if (altAux !== candidates[0]) candidates.push(altAux);
+  }
+
+  const labelMap: Record<string, string> = {};
+  const crefFallbackMap: Record<string, string> = {};
+  const citeMap: Record<string, string> = {};
+  const visited = new Set<string>();
+
+  const scanAux = (auxPath: string) => {
+    const absAux = path.resolve(auxPath);
+    if (visited.has(absAux)) return;
+    let content: string;
+    try {
+      content = fs.readFileSync(absAux, "utf8");
+    } catch {
+      return;
+    }
+    visited.add(absAux);
+    const auxDir = path.dirname(absAux);
+
+    const lines = content.split(/\r?\n/);
+    for (const line of lines) {
+      if (line.startsWith("\\@input{")) {
+        const bal = extractBalancedBrace(line, line.indexOf("{"));
+        if (bal) {
+          const child = path.resolve(auxDir, bal.content.trim());
+          scanAux(child);
+        }
+        continue;
+      }
+
+      if (line.startsWith("\\newlabel{")) {
+        const keyBal = extractBalancedBrace(line, line.indexOf("{"));
+        if (!keyBal) continue;
+        const valOpen = line.indexOf("{", keyBal.endIdx + 1);
+        if (valOpen < 0) continue;
+        const valBal = extractBalancedBrace(line, valOpen);
+        if (!valBal) continue;
+        const key = keyBal.content.trim();
+        const inner = valBal.content.trim();
+        let numStr = "";
+        if (inner.startsWith("{")) {
+          const firstField = extractBalancedBrace(inner, 0);
+          if (firstField) numStr = cleanAuxNumber(firstField.content);
+        } else {
+          numStr = cleanAuxNumber(inner);
+        }
+        if (!numStr || !key) continue;
+
+        if (key.endsWith("@cref")) {
+          const baseKey = key.slice(0, -5);
+          // cref format is often [type][sub][parent]num
+          const strippedCref = numStr.replace(/^(\[[^\]]*\])+/g, "").trim();
+          if (strippedCref) {
+            crefFallbackMap[baseKey] = strippedCref;
+          }
+        } else {
+          labelMap[key] = numStr;
+        }
+        continue;
+      }
+
+      if (line.startsWith("\\bibcite{")) {
+        const keyBal = extractBalancedBrace(line, line.indexOf("{"));
+        if (!keyBal) continue;
+        const valOpen = line.indexOf("{", keyBal.endIdx + 1);
+        if (valOpen < 0) continue;
+        const valBal = extractBalancedBrace(line, valOpen);
+        if (!valBal) continue;
+        const key = keyBal.content.trim();
+        const val = cleanAuxNumber(valBal.content);
+        if (key && val) {
+          citeMap[key] = val;
+        }
+      }
+    }
+  };
+
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      scanAux(cand);
+      break;
+    }
+  }
+
+  for (const [baseKey, val] of Object.entries(crefFallbackMap)) {
+    if (!(baseKey in labelMap)) {
+      labelMap[baseKey] = val;
+    }
+  }
+
+  return { labelMap, citeMap };
+}
+
+const SKIP_MACRO_NAMES = new Set([
+  "figurename",
+  "tablename",
+  "arraystretch",
+  "topfraction",
+  "bottomfraction",
+  "textfraction",
+  "floatpagefraction",
+  "section",
+  "subsection",
+  "subsubsection",
+  "paragraph",
+  "chapter",
+  "appendix",
+  "bibliography",
+  "refname",
+  "bibname",
+  "abstractname",
+  "contentsname",
+  "listfigurename",
+  "listtablename",
+]);
+
+export function extractPreambleMacros(rootFile: string): Record<string, string> {
+  const absRoot = path.resolve(rootFile);
+  const rootDir = path.dirname(absRoot);
+  const macros: Record<string, string> = {};
+  const visited = new Set<string>();
+
+  const scanPreambleFile = (filePath: string, stopAtBeginDoc: boolean) => {
+    const abs = path.resolve(filePath);
+    if (visited.has(abs)) return;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(abs, "utf8");
+    } catch {
+      return;
+    }
+    visited.add(abs);
+    const fileDir = path.dirname(abs);
+
+    const lines = raw.split(/\r?\n/);
+    let sliceEnd = lines.length;
+    if (stopAtBeginDoc) {
+      const idx = lines.findIndex((l) => /\\begin\s*\{document\}/.test(stripTexComment(l)));
+      if (idx >= 0) sliceEnd = idx;
+    }
+    const text = lines.slice(0, sliceEnd).map(stripTexComment).join("\n");
+
+    const cmdRe = /\\(?:newcommand|renewcommand|providecommand)\*?\s*\{\\([a-zA-Z]+)\}\s*\{/g;
+    let m: RegExpExecArray | null;
+    while ((m = cmdRe.exec(text)) !== null) {
+      const name = m[1];
+      if (SKIP_MACRO_NAMES.has(name)) continue;
+      const openIdx = m.index + m[0].length - 1;
+      const bal = extractBalancedBrace(text, openIdx);
+      if (!bal) continue;
+      const body = bal.content.trim();
+      if (!body || body.length > 80) continue;
+      if (/#|\b(?:def|fontsize|AtBegin|selectfont|if|csname|setlength|renewcommand|newcommand|startsection|makeatletter)\b/.test(body)) {
+        continue;
+      }
+      if (/\\@/.test(body)) continue;
+      macros[name] = body;
+    }
+
+    const opRe = /\\DeclareMathOperator\*?\s*\{\\([a-zA-Z]+)\}\s*\{/g;
+    while ((m = opRe.exec(text)) !== null) {
+      const name = m[1];
+      if (SKIP_MACRO_NAMES.has(name)) continue;
+      const openIdx = m.index + m[0].length - 1;
+      const bal = extractBalancedBrace(text, openIdx);
+      if (!bal) continue;
+      const body = bal.content.trim();
+      if (!body || body.length > 60 || /#/.test(body)) continue;
+      macros[name] = `\\operatorname{${body}}`;
+    }
+
+    // Recurse into \input{...} inside preamble
+    const incRe = /\\input\s*\{([^}]+)\}/g;
+    while ((m = incRe.exec(text)) !== null) {
+      const resolved = resolveIncludePath(m[1], rootDir, fileDir);
+      if (resolved) scanPreambleFile(resolved, false);
+    }
+  };
+
+  scanPreambleFile(absRoot, true);
+  return macros;
+}
+
 function hasEnoughProse(tex: string, kind: BlockKind): boolean {
   const cleaned = tex
     .replace(/\\label\s*\{[^}]*\}/g, " ")
@@ -238,31 +505,99 @@ function hasEnoughProse(tex: string, kind: BlockKind): boolean {
 }
 
 const SKIP_ENVS = new Set([
+  "algorithm",
+  "algorithm*",
+  "algorithm2e",
+  "algorithm2e*",
+  "procedure",
+  "procedure*",
+  "function",
+  "function*",
+  "algorithmic",
+  "algorithmicx",
   "tikzpicture",
   "pgfpicture",
+  "tikzcd",
+  "forest",
+  "axis",
+  "semilogxaxis",
+  "loglogaxis",
   "tabular",
+  "tabular*",
   "tabularx",
+  "tabulary",
+  "longtable",
+  "supertabular",
+  "tblr",
+  "tabularray",
   "array",
-  "algorithm",
-  "algorithmic",
-  "lstlisting",
-  "verbatim",
+  "matrix",
+  "pmatrix",
+  "bmatrix",
+  "Bmatrix",
+  "vmatrix",
+  "Vmatrix",
+  "smallmatrix",
+  "cases",
+  "dcases",
+  "rcases",
+  "aligned",
+  "alignedat",
+  "gathered",
+  "split",
   "equation",
   "equation*",
   "align",
   "align*",
+  "flalign",
+  "flalign*",
+  "alignat",
+  "alignat*",
   "gather",
   "gather*",
   "multline",
   "multline*",
+  "eqnarray",
+  "eqnarray*",
+  "subequations",
+  "lstlisting",
+  "minted",
+  "verbatim",
+  "verbatim*",
+  "BVerbatim",
+  "Verbatim",
   "thebibliography",
   "filecontents",
+  "filecontents*",
   "comment",
   "MSCcodes",
   "AMS",
+  "IEEEbiography",
+  "IEEEbiographynophoto",
+  "adjustbox",
 ]);
 
-const FLOAT_ENVS = new Set(["figure", "figure*", "table", "table*", "algorithm", "algorithm*"]);
+const FLOAT_ENVS = new Set([
+  "figure",
+  "figure*",
+  "table",
+  "table*",
+  "algorithm",
+  "algorithm*",
+  "algorithm2e",
+  "algorithm2e*",
+  "procedure",
+  "procedure*",
+  "function",
+  "function*",
+  "sidewaysfigure",
+  "sidewaystable",
+  "wrapfigure",
+  "wraptable",
+  "subfigure",
+  "subtable",
+  "subalgorithm",
+]);
 
 const PROSE_BOUNDARY_ENVS = new Set([
   "abstract",
@@ -277,19 +612,139 @@ const PROSE_BOUNDARY_ENVS = new Set([
   "remark",
   "example",
   "proof",
+  "conjecture",
+  "claim",
+  "assumption",
+  "fact",
+  "observation",
+  "notation",
+  "problem",
+  "property",
+  "note",
+  "exercise",
+  "solution",
+  "case",
+  "subcase",
+  "step",
   "itemize",
   "enumerate",
   "description",
   "quote",
   "quotation",
+  "frontmatter",
+  "titlepage",
+]);
+
+const SEMANTIC_ENV_CONTEXTS = new Set([
+  "abstract",
+  "keywords",
+  "acknowledgments",
+  "acknowledgements",
+  "theorem",
+  "lemma",
+  "proposition",
+  "corollary",
+  "definition",
+  "remark",
+  "example",
+  "proof",
+  "conjecture",
+  "claim",
+  "assumption",
+  "fact",
+  "observation",
+  "notation",
+  "problem",
+  "property",
+  "note",
+  "exercise",
+  "solution",
+]);
+
+const WRAPPER_IGNORE_ENVS = new Set([
+  "center",
+  "flushleft",
+  "flushright",
+  "minipage",
+  "sloppypar",
+  "singlespace",
+  "doublespace",
+  "onehalfspace",
+  "spacing",
+  "small",
+  "footnotesize",
 ]);
 
 const DIRECTIVE_ONLY_RE =
-  /^\\(label|setcounter|addtocounter|FloatBarrier|Needspace|newpage|clearpage|cleardoublepage|pagebreak|vspace|hspace|smallskip|medskip|bigskip|centering|raggedright|raggedleft|maketitle|headers|author|subtitle|bibliographystyle|bibliography|addbibresource|includegraphics|subfile|input|include|hfill|noindent|refstepcounter|theoremstyle|if[a-zA-Z]*|fi|else|csname|endcsname|def|renewcommand|newcommand|providecommand|setlength|pagestyle|thispagestyle|tableofcontents|appendix|medskip|noindent)\b/;
+  /^\\(label|setcounter|addtocounter|FloatBarrier|Needspace|newpage|clearpage|cleardoublepage|pagebreak|vspace|hspace|smallskip|medskip|bigskip|centering|raggedright|raggedleft|maketitle|headers|author|subtitle|bibliographystyle|bibliography|addbibresource|includegraphics|subfile|input|include|hfill|noindent|refstepcounter|theoremstyle|if[a-zA-Z]*|fi|else|csname|endcsname|def|renewcommand|newcommand|providecommand|DeclareMathOperator|setlength|addtolength|pagestyle|thispagestyle|tableofcontents|appendix|clubpenalty|widowpenalty|displaywidowpenalty|brokenpenalty|tolerance|emergencystretch|linespread|small|footnotesize|scriptsize|tiny|normalsize|large|Large|LARGE|huge|Huge|bfseries|itshape|rmfamily|sffamily|ttfamily|normalfont|raggedbottom|flushbottom|allowdisplaybreaks|sloppy|fussy|SetKw[a-zA-Z]*|DontPrintSemicolon|LinesNumbered|RestyleAlgo|DecMargin|IncMargin|email|address|affiliation|hypersetup|lstset|tikzset|pgfplotsset|printbibliography|listoffigures|listoftables|vfill|indent|newline|linebreak|nolinebreak|nopagebreak|endinput|makeatletter|makeatother|protect|relax|begingroup|endgroup|ChapterBodyStart|ChapterBodyEnd)\b/;
 
+const BARE_TEX_ASSIGN_RE = /^\\[a-zA-Z@]+\s*=\s*-?\d+/;
 const INCLUDE_CMD_RE = /^\\(subfile|input|include)\s*\{([^}]+)\}/;
-const HEADING_CMD_RE = /^\\(section|subsection|subsubsection)\*?\s*(\[[^\]]*\])?\s*\{/;
-const CAPTION_CMD_RE = /\\caption\*?\s*(\[[^\]]*\])?\s*\{/;
+const HEADING_CMD_RE = /^\\(chapter|section|subsection|subsubsection|paragraph)\*?\s*(\[[^\]]*\])?\s*\{/;
+const CAPTION_CMD_RE = /\\(?:sub)?caption\*?\s*(\[[^\]]*\])?\s*\{/;
+const CAPTIONOF_CMD_RE = /\\captionof\*?\s*\{[^}]+\}\s*(\[[^\]]*\])?\s*\{/;
+const MACRO_DEF_CMD_RE = /^\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator)\*?\s*\{/;
+
+function findUnescapedToken(text: string, token: "\\[" | "\\]" | "$$", fromIdx = 0): number {
+  for (let i = fromIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") {
+      if (token === "\\[" && text[i + 1] === "[") return i;
+      if (token === "\\]" && text[i + 1] === "]") return i;
+      i++; // skip escaped next char (so \\[ or \\] or \$ are skipped)
+      continue;
+    }
+    if (token === "$$" && ch === "$" && text[i + 1] === "$") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function getActiveEnvContext(envStack: string[]): string | undefined {
+  for (let k = envStack.length - 1; k >= 0; k--) {
+    if (SEMANTIC_ENV_CONTEXTS.has(envStack[k])) {
+      return envStack[k];
+    }
+  }
+  return undefined;
+}
+
+function extractInlineCaption(
+  lines: string[],
+  i: number,
+  endIdx: number,
+  trimmed: string
+): { content: string; spanLines: number } | null {
+  const m = CAPTION_CMD_RE.exec(trimmed) ?? CAPTIONOF_CMD_RE.exec(trimmed);
+  if (!m) return null;
+  const combinedStart = lines.slice(i, Math.min(endIdx, i + 20)).map(stripTexComment);
+  const combined = combinedStart.join("\n");
+  const cMatch = CAPTION_CMD_RE.exec(combined) ?? CAPTIONOF_CMD_RE.exec(combined);
+  if (!cMatch) return null;
+  const openIdx = cMatch.index + cMatch[0].length - 1;
+  const bal = extractBalancedBrace(combined, openIdx);
+  if (!bal) return null;
+  const spanLines = combined.slice(0, bal.endIdx + 1).split("\n").length;
+  return { content: bal.content.trim(), spanLines };
+}
+
+function stripEnvOptionalArg(text: string): string {
+  const leadTrimmed = text.trimStart();
+  if (!leadTrimmed.startsWith("[")) return leadTrimmed;
+  const after = skipBalancedBracket(leadTrimmed, 0);
+  if (after > 0) return leadTrimmed.slice(after).trim();
+  return leadTrimmed;
+}
+
+function isDirectiveOnlyLine(trimmed: string): boolean {
+  if (BARE_TEX_ASSIGN_RE.test(trimmed)) return true;
+  if (DIRECTIVE_ONLY_RE.test(trimmed)) {
+    const withoutLabels = trimmed.replace(/\\label\s*\{[^}]*\}/g, "").trim();
+    if (!withoutLabels || DIRECTIVE_ONLY_RE.test(withoutLabels)) return true;
+  }
+  return false;
+}
 
 function resolveIncludePath(rawArg: string, rootDir: string, fileDir: string): string | null {
   const clean = rawArg.trim();
@@ -319,7 +774,8 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
     startLine: number,
     endLine: number,
     kind: BlockKind,
-    rawLines: string[]
+    rawLines: string[],
+    extra?: { envContext?: string; fallbackSyncLine?: number }
   ) => {
     const sourceTex = rawLines.join("\n").replace(/^\s*\n|\n\s*$/g, "").trim();
     if (!sourceTex || !hasEnoughProse(sourceTex, kind)) return;
@@ -337,6 +793,8 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
       kind,
       sourceTex,
       hash: hashTex(sourceTex),
+      ...(extra?.envContext ? { envContext: extra.envContext } : {}),
+      ...(extra?.fallbackSyncLine ? { fallbackSyncLine: extra.fallbackSyncLine } : {}),
     });
   };
 
@@ -354,11 +812,25 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
     const lines = content.split(/\r?\n/);
     let startIdx = 0;
     let endIdx = lines.length;
+    let rootTitleExtracted = false;
 
     const beginDocIdx = lines.findIndex((l) => /\\begin\s*\{document\}/.test(stripTexComment(l)));
+    const endDocIdx =
+      beginDocIdx >= 0
+        ? lines.findIndex((l, i) => i >= beginDocIdx + 1 && /\\end\s*\{document\}/.test(stripTexComment(l)))
+        : -1;
+
+    let maketitleLine: number | undefined;
+    if (isRoot && beginDocIdx >= 0) {
+      const bodyEnd = endDocIdx >= 0 ? endDocIdx : lines.length;
+      const mtIdx = lines.findIndex(
+        (l, i) => i >= beginDocIdx + 1 && i < bodyEnd && /\\maketitle\b/.test(stripTexComment(l))
+      );
+      if (mtIdx >= 0) maketitleLine = mtIdx + 1;
+    }
+
     if (beginDocIdx >= 0) {
       if (isRoot) {
-        // Extract \title{...} from preamble once
         const preText = lines.slice(0, beginDocIdx).map(stripTexComment).join("\n");
         const titleM = /\\title\s*(\[[^\]]*\])?\s*\{/.exec(preText);
         if (titleM) {
@@ -366,16 +838,16 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
           const bal = extractBalancedBrace(preText, openIdx);
           if (bal) {
             const titleLine = preText.slice(0, titleM.index).split("\n").length;
-            const titleEnd = preText.slice(0, bal.endIdx).split("\n").length;
-            pushBlock(absFile, titleLine, titleEnd, "title", [bal.content.trim()]);
+            const titleEnd = preText.slice(0, bal.endIdx + 1).split("\n").length;
+            pushBlock(absFile, titleLine, titleEnd, "title", [bal.content.trim()], {
+              fallbackSyncLine: maketitleLine,
+            });
+            rootTitleExtracted = true;
           }
         }
       }
       startIdx = beginDocIdx + 1;
     }
-    const endDocIdx = lines.findIndex(
-      (l, i) => i >= startIdx && /\\end\s*\{document\}/.test(stripTexComment(l))
-    );
     if (endDocIdx >= 0) {
       endIdx = endDocIdx;
     }
@@ -383,106 +855,279 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
     const fileDir = path.dirname(absFile);
     let skipDepth = 0;
     let floatDepth = 0;
+    let displayMathEnd: "\\]" | "$$" | null = null;
     const envStack: string[] = [];
 
     let pendingStart = -1;
     let pendingEnd = -1;
     let pendingKind: BlockKind = "paragraph";
+    let pendingEnvContext: string | undefined;
     let pendingLines: string[] = [];
 
     const flush = () => {
       if (pendingLines.length > 0 && pendingStart > 0) {
-        pushBlock(absFile, pendingStart, pendingEnd, pendingKind, pendingLines);
+        pushBlock(absFile, pendingStart, pendingEnd, pendingKind, pendingLines, {
+          envContext: pendingEnvContext,
+        });
       }
       pendingStart = -1;
       pendingEnd = -1;
       pendingKind = "paragraph";
+      pendingEnvContext = undefined;
       pendingLines = [];
+    };
+
+    const appendProseLine = (text: string, lineNum: number) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      if (pendingStart < 0) {
+        pendingStart = lineNum;
+        pendingKind = "paragraph";
+        pendingEnvContext = getActiveEnvContext(envStack);
+      }
+      pendingEnd = lineNum;
+      pendingLines.push(cleaned);
     };
 
     for (let i = startIdx; i < endIdx; i++) {
       const lineNum = i + 1;
       const stripped = stripTexComment(lines[i]);
-      const trimmed = stripped.trim();
+      let trimmed = stripped.trim();
 
-      // Handle nested \begin{...} / \end{...} tracking
-      const beginM = /\\begin\s*\{([^}]+)\}/.exec(trimmed);
-      const endM = /\\end\s*\{([^}]+)\}/.exec(trimmed);
+      // Handle ongoing multi-line display math (\[ ... \] or $$ ... $$)
+      if (displayMathEnd !== null) {
+        const closeIdx = findUnescapedToken(trimmed, displayMathEnd);
+        if (closeIdx < 0) {
+          continue;
+        }
+        const afterClose = trimmed.slice(closeIdx + displayMathEnd.length).trim();
+        displayMathEnd = null;
+        if (!afterClose) continue;
+        trimmed = afterClose;
+      }
 
       if (trimmed === "") {
         flush();
         continue;
       }
 
-      if (beginM) {
-        const envName = beginM[1].trim();
-        if (PROSE_BOUNDARY_ENVS.has(envName) || SKIP_ENVS.has(envName) || FLOAT_ENVS.has(envName)) {
-          flush();
-        }
-        envStack.push(envName);
-        if (FLOAT_ENVS.has(envName)) floatDepth++;
-        if (SKIP_ENVS.has(envName)) {
-          skipDepth++;
-          if (envName === "algorithm" || envName === "algorithm*") {
-            // allow captions inside algorithm handled below
+      // Skip multi-line macro definitions inside document body (e.g. \newcommand{\foo}[1]{\begin{adjustbox}...})
+      if (floatDepth === 0 && skipDepth === 0 && MACRO_DEF_CMD_RE.test(trimmed)) {
+        flush();
+        const combined = lines.slice(i, Math.min(endIdx, i + 25)).map(stripTexComment).join("\n");
+        const firstBrace = combined.indexOf("{");
+        const nameBal = firstBrace >= 0 ? extractBalancedBrace(combined, firstBrace) : null;
+        if (nameBal) {
+          let cursor = nameBal.endIdx + 1;
+          while (cursor < combined.length && /\s/.test(combined[cursor])) cursor++;
+          // skip optional [nargs] and [default]
+          while (combined[cursor] === "[") {
+            const nextPos = skipBalancedBracket(combined, cursor);
+            if (nextPos <= cursor) break;
+            cursor = nextPos;
+            while (cursor < combined.length && /\s/.test(combined[cursor])) cursor++;
           }
-          continue;
-        }
-        // Handle single-line \begin{env} text \end{env}
-        if (endM && endM[1].trim() === envName) {
-          envStack.pop();
-          if (FLOAT_ENVS.has(envName)) floatDepth = Math.max(0, floatDepth - 1);
-          continue;
-        }
-        if (PROSE_BOUNDARY_ENVS.has(envName) || FLOAT_ENVS.has(envName)) {
-          // Capture inline prose after \begin{abstract} etc. if any
-          const after = trimmed.slice(beginM.index + beginM[0].length).replace(/^\[[^\]]*\]/, "").trim();
-          if (after && !DIRECTIVE_ONLY_RE.test(after) && floatDepth === 0 && skipDepth === 0) {
-            pendingStart = lineNum;
-            pendingEnd = lineNum;
-            pendingKind = "paragraph";
-            pendingLines.push(after);
-          }
-          continue;
-        }
-      }
-
-      if (endM && (!beginM || beginM[1].trim() !== endM[1].trim())) {
-        const envName = endM[1].trim();
-        if (PROSE_BOUNDARY_ENVS.has(envName) || SKIP_ENVS.has(envName) || FLOAT_ENVS.has(envName)) {
-          flush();
-        }
-        const popIdx = envStack.lastIndexOf(envName);
-        if (popIdx >= 0) envStack.splice(popIdx, 1);
-        if (FLOAT_ENVS.has(envName)) floatDepth = Math.max(0, floatDepth - 1);
-        if (SKIP_ENVS.has(envName)) {
-          skipDepth = Math.max(0, skipDepth - 1);
-        }
-        continue;
-      }
-
-      // Captions inside figure/table/algorithm floats
-      if (floatDepth > 0) {
-        const capM = CAPTION_CMD_RE.exec(trimmed);
-        if (capM) {
-          flush();
-          // Collect lines until balanced caption closing brace
-          let combined = lines.slice(i, Math.min(endIdx, i + 12)).map(stripTexComment).join("\n");
-          const cMatch = CAPTION_CMD_RE.exec(combined);
-          if (cMatch) {
-            const openIdx = cMatch.index + cMatch[0].length - 1;
-            const bal = extractBalancedBrace(combined, openIdx);
-            if (bal) {
-              const spanLines = combined.slice(0, bal.endIdx + 1).split("\n").length;
-              pushBlock(absFile, lineNum, lineNum + spanLines - 1, "caption", [bal.content.trim()]);
+          if (combined[cursor] === "{") {
+            const bodyBal = extractBalancedBrace(combined, cursor);
+            if (bodyBal) {
+              const spanLines = combined.slice(0, bodyBal.endIdx + 1).split("\n").length;
               i += spanLines - 1;
+              continue;
             }
           }
         }
         continue;
       }
 
+      // Extract \title{...} inside document body (e.g. frontmatter) if not yet extracted from preamble
+      if (isRoot && !rootTitleExtracted && floatDepth === 0 && skipDepth === 0 && /^\\title\s*(\[[^\]]*\])?\s*\{/.test(trimmed)) {
+        flush();
+        const titleM = /^\\title\s*(\[[^\]]*\])?\s*\{/.exec(trimmed);
+        if (titleM) {
+          const leadSpaces = stripped.length - stripped.trimStart().length;
+          const openCol = leadSpaces + titleM[0].length - 1;
+          const bal = extractBalancedBraceAcrossLines(lines, i, endIdx, openCol, 10);
+          if (bal) {
+            pushBlock(absFile, lineNum, bal.endLineIdx + 1, "title", [bal.content.trim()], {
+              fallbackSyncLine: maketitleLine,
+            });
+            rootTitleExtracted = true;
+            i = bal.endLineIdx;
+            continue;
+          }
+        }
+      }
+
+      // Check for \begin{...} / \end{...}
+      const beginM = /\\begin\s*\{([^}]+)\}/.exec(trimmed);
+      const endM = /\\end\s*\{([^}]+)\}/.exec(trimmed);
+
+      if (beginM && (!endM || beginM.index <= endM.index)) {
+        const envName = beginM[1].trim();
+        const before = trimmed.slice(0, beginM.index).trim();
+        const isSkip = SKIP_ENVS.has(envName);
+        const isFloat = FLOAT_ENVS.has(envName);
+        const isBoundary = PROSE_BOUNDARY_ENVS.has(envName);
+        const isWrapper = WRAPPER_IGNORE_ENVS.has(envName);
+
+        if (before && floatDepth === 0 && skipDepth === 0 && !isDirectiveOnlyLine(before)) {
+          appendProseLine(before, lineNum);
+        }
+        if (isBoundary || isSkip || isFloat || isWrapper) {
+          flush();
+        }
+        envStack.push(envName);
+        if (isFloat) floatDepth++;
+        if (isSkip) skipDepth++;
+
+        const sameEndRe = new RegExp(`\\\\end\\s*\\{\\s*${envName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\}`);
+        const afterBeginRaw = trimmed.slice(beginM.index + beginM[0].length);
+        const sameEndM = sameEndRe.exec(afterBeginRaw);
+
+        if (sameEndM) {
+          // Single-line \begin{env}[opt] content \end{env}
+          if (isFloat && !isSkip) {
+            const cap = extractInlineCaption(lines, i, endIdx, afterBeginRaw.slice(0, sameEndM.index));
+            if (cap) pushBlock(absFile, lineNum, lineNum + cap.spanLines - 1, "caption", [cap.content]);
+          } else if (isFloat && isSkip) {
+            const cap = extractInlineCaption(lines, i, endIdx, afterBeginRaw.slice(0, sameEndM.index));
+            if (cap) pushBlock(absFile, lineNum, lineNum + cap.spanLines - 1, "caption", [cap.content]);
+          } else if (!isSkip && floatDepth === 0) {
+            const inner = stripEnvOptionalArg(afterBeginRaw.slice(0, sameEndM.index));
+            if (inner && !isDirectiveOnlyLine(inner)) {
+              appendProseLine(inner, lineNum);
+              flush();
+            }
+          }
+          const popIdx = envStack.lastIndexOf(envName);
+          if (popIdx >= 0) envStack.splice(popIdx, 1);
+          if (isFloat) floatDepth = Math.max(0, floatDepth - 1);
+          if (isSkip) skipDepth = Math.max(0, skipDepth - 1);
+
+          const trailing = afterBeginRaw.slice(sameEndM.index + sameEndM[0].length).trim();
+          if (trailing && floatDepth === 0 && skipDepth === 0 && !isDirectiveOnlyLine(trailing)) {
+            appendProseLine(trailing, lineNum);
+          }
+          continue;
+        }
+
+        if (isFloat) {
+          const afterOpt = stripEnvOptionalArg(afterBeginRaw);
+          if (afterOpt && (CAPTION_CMD_RE.test(afterOpt) || CAPTIONOF_CMD_RE.test(afterOpt))) {
+            const cap = extractInlineCaption(lines, i, endIdx, afterOpt);
+            if (cap) {
+              pushBlock(absFile, lineNum, lineNum + cap.spanLines - 1, "caption", [cap.content]);
+              i += cap.spanLines - 1;
+            }
+          }
+          continue;
+        }
+        if (isSkip) {
+          continue;
+        }
+        if (isBoundary || isWrapper) {
+          const afterOpt = stripEnvOptionalArg(afterBeginRaw);
+          if (afterOpt && floatDepth === 0 && skipDepth === 0 && !isDirectiveOnlyLine(afterOpt)) {
+            appendProseLine(afterOpt, lineNum);
+          }
+          continue;
+        }
+        // Unknown wrapper environment with no content left on line: ignore wrapper line cleanly
+        const afterOpt = stripEnvOptionalArg(afterBeginRaw);
+        if (!afterOpt) {
+          continue;
+        }
+        if (afterOpt.startsWith("{")) {
+          const argBal = extractBalancedBrace(afterOpt, 0);
+          if (argBal && !afterOpt.slice(argBal.endIdx + 1).trim()) {
+            continue;
+          }
+        }
+        continue;
+      }
+
+      if (endM && (!beginM || endM.index < beginM.index)) {
+        const envName = endM[1].trim();
+        const isSkip = SKIP_ENVS.has(envName);
+        const isFloat = FLOAT_ENVS.has(envName);
+        const isBoundary = PROSE_BOUNDARY_ENVS.has(envName);
+        const isWrapper = WRAPPER_IGNORE_ENVS.has(envName);
+        const before = trimmed.slice(0, endM.index).trim();
+        if (before && floatDepth === 0 && skipDepth === 0 && !isDirectiveOnlyLine(before)) {
+          appendProseLine(before, lineNum);
+        }
+        if (isBoundary || isSkip || isFloat || isWrapper || !isDirectiveOnlyLine(trimmed)) {
+          flush();
+        }
+        const popIdx = envStack.lastIndexOf(envName);
+        if (popIdx >= 0) envStack.splice(popIdx, 1);
+        if (isFloat) floatDepth = Math.max(0, floatDepth - 1);
+        if (isSkip) skipDepth = Math.max(0, skipDepth - 1);
+        const afterEnd = trimmed.slice(endM.index + endM[0].length).trim();
+        if (afterEnd && floatDepth === 0 && skipDepth === 0 && !isDirectiveOnlyLine(afterEnd)) {
+          appendProseLine(afterEnd, lineNum);
+        }
+        continue;
+      }
+
+      // Captions inside figure/table/algorithm/algorithm2e floats
+      if (floatDepth > 0) {
+        const cap = extractInlineCaption(lines, i, endIdx, trimmed);
+        if (cap) {
+          flush();
+          pushBlock(absFile, lineNum, lineNum + cap.spanLines - 1, "caption", [cap.content]);
+          i += cap.spanLines - 1;
+        }
+        continue;
+      }
+
       if (skipDepth > 0) continue;
+
+      // Display math detection (single-line or multi-line \[ ... \] or $$ ... $$)
+      const openBracketMath = findUnescapedToken(trimmed, "\\[");
+      const openDollarMath = findUnescapedToken(trimmed, "$$");
+      let mathOpenIdx = -1;
+      let mathDelim: "\\[" | "$$" | null = null;
+      if (openBracketMath >= 0 && (openDollarMath < 0 || openBracketMath < openDollarMath)) {
+        mathOpenIdx = openBracketMath;
+        mathDelim = "\\[";
+      } else if (openDollarMath >= 0) {
+        mathOpenIdx = openDollarMath;
+        mathDelim = "$$";
+      }
+      if (mathOpenIdx >= 0 && mathDelim !== null) {
+        const beforeMath = trimmed.slice(0, mathOpenIdx).trim();
+        if (beforeMath && !isDirectiveOnlyLine(beforeMath)) {
+          appendProseLine(beforeMath, lineNum);
+        }
+        flush();
+        const closeDelim: "\\]" | "$$" = mathDelim === "\\[" ? "\\]" : "$$";
+        const closeIdx = findUnescapedToken(trimmed, closeDelim, mathOpenIdx + mathDelim.length);
+        if (closeIdx < 0) {
+          displayMathEnd = closeDelim;
+        } else {
+          const afterMath = trimmed.slice(closeIdx + closeDelim.length).trim();
+          if (afterMath && !isDirectiveOnlyLine(afterMath)) {
+            appendProseLine(afterMath, lineNum);
+          }
+        }
+        continue;
+      }
+      if (trimmed.startsWith("\\]") || trimmed === "\\par") {
+        flush();
+        continue;
+      }
+
+      // Standalone \captionof outside floats
+      if (CAPTIONOF_CMD_RE.test(trimmed)) {
+        const cap = extractInlineCaption(lines, i, endIdx, trimmed);
+        if (cap) {
+          flush();
+          pushBlock(absFile, lineNum, lineNum + cap.spanLines - 1, "caption", [cap.content]);
+          i += cap.spanLines - 1;
+          continue;
+        }
+      }
 
       // Follow \subfile / \input / \include in document body order
       const incM = INCLUDE_CMD_RE.exec(trimmed);
@@ -493,48 +1138,56 @@ export function extractProjectBlocks(rootFile: string): TexParagraphBlock[] {
         continue;
       }
 
-      // Headings
+      // Headings (multi-line supported)
       const headM = HEADING_CMD_RE.exec(trimmed);
       if (headM) {
         flush();
-        const openIdx = headM.index + headM[0].length - 1;
-        const bal = extractBalancedBrace(trimmed, openIdx);
+        const leadSpaces = stripped.length - stripped.trimStart().length;
+        const openCol = leadSpaces + headM[0].length - 1;
+        const bal = extractBalancedBraceAcrossLines(
+          lines,
+          i,
+          endIdx,
+          openCol,
+          10
+        );
         if (bal) {
-          pushBlock(absFile, lineNum, lineNum, "heading", [bal.content.trim()]);
+          pushBlock(absFile, lineNum, bal.endLineIdx + 1, "heading", [bal.content.trim()]);
+          i = bal.endLineIdx;
         }
         continue;
       }
 
-      // Standalone paragraph break / display math line / directive
-      if (trimmed === "\\par" || trimmed.startsWith("\\[") || trimmed === "\\]" || trimmed === "$$") {
+      if (isDirectiveOnlyLine(trimmed)) {
         flush();
         continue;
       }
-      if (DIRECTIVE_ONLY_RE.test(trimmed)) {
-        // Keep inline \label{...} inside a continuing paragraph only if mixed with prose
-        const withoutLabels = trimmed.replace(/\\label\s*\{[^}]*\}/g, "").trim();
-        if (!withoutLabels || DIRECTIVE_ONLY_RE.test(withoutLabels)) {
-          flush();
-          continue;
-        }
-      }
 
-      // List \item starts a fresh block
-      if (/^\\item(\[[^\]]*\])?\b/.test(trimmed)) {
+      // List \item starts a fresh block (balanced optional label)
+      if (/^\\item(?![a-zA-Z])/.test(trimmed)) {
         flush();
+        let rest = trimmed.replace(/^\\item\s*/, "");
+        let labelPrefix = "";
+        if (rest.startsWith("[")) {
+          const endBracket = skipBalancedBracket(rest, 0);
+          if (endBracket > 0) {
+            const rawLbl = rest.slice(1, endBracket - 1).trim();
+            rest = rest.slice(endBracket).trim();
+            if (rawLbl && /[a-zA-Z0-9\u4e00-\u9fff]/.test(rawLbl) && !/^\\(bullet|cdot|circ|textbullet|diamond|star|ast|square|blacktriangleright)$/.test(rawLbl)) {
+              labelPrefix = `${rawLbl} `;
+            }
+          }
+        }
         pendingStart = lineNum;
         pendingEnd = lineNum;
         pendingKind = "item";
-        pendingLines.push(trimmed.replace(/^\\item\s*(\[[^\]]*\])?\s*/, "").trim());
+        pendingEnvContext = getActiveEnvContext(envStack);
+        const itemText = `${labelPrefix}${rest}`.trim();
+        if (itemText) pendingLines.push(itemText);
         continue;
       }
 
-      if (pendingStart < 0) {
-        pendingStart = lineNum;
-        pendingKind = "paragraph";
-      }
-      pendingEnd = lineNum;
-      pendingLines.push(trimmed);
+      appendProseLine(trimmed, lineNum);
     }
 
     flush();
@@ -553,18 +1206,26 @@ export function attachSynctexGeometry(
   const parsed = parseSynctexLayout(pdfPath, filterFiles);
   if (!parsed) return [];
 
-  for (const b of blocks) {
-    const fileMap = parsed.boxesByFileLine.get(path.resolve(b.file));
-    if (!fileMap) continue;
+  const lastBottomByFilePage = new Map<string, number>();
 
-    const collected: SynctexLineBox[] = [];
-    for (let ln = b.startLine; ln <= b.endLine; ln++) {
-      const hit = fileMap.get(ln);
-      if (hit) collected.push(...hit);
-    }
-    if (collected.length === 0) {
-      const nextHit = fileMap.get(b.endLine + 1);
-      if (nextHit) collected.push(...nextHit);
+  for (const b of blocks) {
+    const absFile = path.resolve(b.file);
+    const fileMap = parsed.boxesByFileLine.get(absFile);
+    let collected: SynctexLineBox[] = [];
+
+    if (fileMap) {
+      for (let ln = b.startLine; ln <= b.endLine; ln++) {
+        const hit = fileMap.get(ln);
+        if (hit) collected.push(...hit);
+      }
+      if (collected.length === 0 && b.fallbackSyncLine) {
+        const fbHit = fileMap.get(b.fallbackSyncLine);
+        if (fbHit) collected.push(...fbHit);
+      }
+      if (collected.length === 0) {
+        const nextHit = fileMap.get(b.endLine + 1);
+        if (nextHit) collected.push(...nextHit);
+      }
     }
     if (collected.length === 0) continue;
 
@@ -575,7 +1236,19 @@ export function attachSynctexGeometry(
       if (bx.page > maxPage) maxPage = bx.page;
     }
 
-    const endPageBoxes = collected.filter((bx) => bx.page === maxPage);
+    let endPageBoxes = collected.filter((bx) => bx.page === maxPage);
+
+    // Eliminate leading bleed boxes from the previous block on the same file & page
+    const fpKey = `${absFile}::${maxPage}`;
+    const prevBottom = lastBottomByFilePage.get(fpKey);
+    if (prevBottom !== undefined && b.kind !== "caption") {
+      const hasBleed = endPageBoxes.some((bx) => bx.v <= prevBottom + 1.5);
+      const hasAfter = endPageBoxes.some((bx) => bx.v > prevBottom + 2.5);
+      if (hasBleed && hasAfter) {
+        endPageBoxes = endPageBoxes.filter((bx) => bx.v > prevBottom + 1.5);
+      }
+    }
+
     let startBp = Infinity;
     let bottomBp = 0;
     let leftBp = Infinity;
@@ -596,6 +1269,10 @@ export function attachSynctexGeometry(
     b.leftBp = Number.isFinite(leftBp) ? leftBp : 36;
     b.rightBp = rightBp > b.leftBp ? rightBp : b.leftBp + 400;
 
+    if (b.kind !== "caption") {
+      lastBottomByFilePage.set(fpKey, Math.max(prevBottom ?? 0, bottomBp));
+    }
+
     const pLayout = parsed.pageLayouts.get(maxPage);
     if (pLayout) {
       const sameColumn = (lnH: number, lnW: number): boolean => {
@@ -605,18 +1282,70 @@ export function attachSynctexGeometry(
         const pageMid = (pLayout.pageTextLeft + pLayout.pageTextRight) / 2;
         return (blockCenter <= pageMid) === (lineCenter <= pageMid);
       };
-      let nextTop: number | null = null;
+      let nextLine: { topBp: number; bottomBp: number } | null = null;
       for (const ln of pLayout.lines) {
-        if (ln.topBp > bottomBp + 1.0 && ln.w > 40 && sameColumn(ln.h, ln.w)) {
-          nextTop = ln.topBp;
+        if (
+          ln.bottomBp > bottomBp + 2.5 &&
+          ln.topBp >= bottomBp - 2.0 &&
+          ln.w > 24 &&
+          sameColumn(ln.h, ln.w)
+        ) {
+          nextLine = ln;
           break;
         }
       }
-      b.cutBp =
-        nextTop !== null ? (bottomBp + Math.min(nextTop, bottomBp + 24)) / 2 : bottomBp + 4;
+      if (nextLine) {
+        if (nextLine.topBp > bottomBp) {
+          b.cutBp = bottomBp + Math.min(nextLine.topBp - bottomBp, 16) * 0.48;
+        } else {
+          b.cutBp = Math.min(bottomBp + 0.8, nextLine.bottomBp - 4);
+        }
+      } else {
+        b.cutBp = bottomBp + 4;
+      }
     } else {
       b.cutBp = bottomBp + 4;
     }
+  }
+
+  // Fallback title placement: detect topmost title cluster on Page 1 above first body block
+  for (const b of blocks) {
+    if (b.kind !== "title" || b.page !== undefined) continue;
+    const p1Layout = parsed.pageLayouts.get(1);
+    if (!p1Layout || p1Layout.lines.length === 0) continue;
+    let firstBodyStartBp = Infinity;
+    for (const other of blocks) {
+      if (other !== b && other.page === 1 && other.startBp !== undefined) {
+        if (other.startBp < firstBodyStartBp) firstBodyStartBp = other.startBp;
+      }
+    }
+    const maxAllowedBottom = Number.isFinite(firstBodyStartBp) ? firstBodyStartBp - 6 : 260;
+    const candidates = p1Layout.lines.filter(
+      (ln) => ln.topBp >= 30 && ln.bottomBp < maxAllowedBottom && ln.w > 24
+    );
+    if (candidates.length === 0) continue;
+    const cluster = [candidates[0]];
+    for (let k = 1; k < candidates.length; k++) {
+      if (candidates[k].topBp - cluster[cluster.length - 1].bottomBp <= 16) {
+        cluster.push(candidates[k]);
+      } else {
+        break;
+      }
+    }
+    const startBp = cluster[0].topBp;
+    const bottomBp = cluster[cluster.length - 1].bottomBp;
+    const leftBp = Math.min(...cluster.map((ln) => ln.h));
+    const rightBp = Math.max(...cluster.map((ln) => ln.h + ln.w));
+    const nextAfter = p1Layout.lines.find((ln) => ln.topBp > bottomBp + 1.5);
+    b.startPage = 1;
+    b.page = 1;
+    b.startBp = startBp;
+    b.bottomBp = bottomBp;
+    b.leftBp = leftBp;
+    b.rightBp = rightBp;
+    b.cutBp = nextAfter
+      ? bottomBp + Math.min(nextAfter.topBp - bottomBp, 16) * 0.48
+      : bottomBp + 4;
   }
 
   return Array.from(parsed.pageLayouts.values()).map((p) => ({
@@ -722,6 +1451,8 @@ export function buildTranslationState(
 
   const blocks = extractProjectBlocks(absRoot);
   const pageLayouts = attachSynctexGeometry(blocks, pdfPath);
+  const { labelMap, citeMap } = parseAuxReferences(absRoot, pdfPath);
+  const macros = extractPreambleMacros(absRoot);
 
   // Pass 1: exact content-hash claims (0 tokens, reorder-safe)
   const claimedHashes = new Set<string>();
@@ -869,6 +1600,9 @@ export function buildTranslationState(
     },
     blocks: views,
     pageLayouts,
+    labelMap,
+    citeMap,
+    macros,
   };
 }
 
@@ -941,7 +1675,7 @@ export function getTranslationTasks(
   const full = buildTranslationState(dataDir, rootFile, pdfPath, opts.targetLanguage);
   const scope: TranslationScope = opts.scope ?? "stale_only";
   const defaultLimit = scope === "all" || scope === "file" ? 20 : 12;
-  const limit = Math.min(Math.max(1, opts.limit ?? defaultLimit), 30);
+  const limit = Math.min(Math.max(1, opts.limit ?? defaultLimit), 50);
 
   if (opts.blockHash) {
     const match = full.blocks.find((b) => b.hash === opts.blockHash);
@@ -952,6 +1686,7 @@ export function getTranslationTasks(
             loc: `${match.relFile}:L${match.startLine}-${match.endLine}`,
             kind: match.kind,
             status: match.status,
+            ...(match.envContext ? { envContext: match.envContext } : {}),
             text: compactSourceForPrompt(match.sourceTex),
           },
         ]
@@ -990,6 +1725,7 @@ export function getTranslationTasks(
     loc: `${b.relFile}:L${b.startLine}-${b.endLine}`,
     kind: b.kind,
     status: b.status,
+    ...(b.envContext ? { envContext: b.envContext } : {}),
     text: compactSourceForPrompt(b.sourceTex),
   }));
 
@@ -1019,6 +1755,7 @@ export function saveTranslations(
   remainingMissing: number;
   totalSynced: number;
   revision: number;
+  unmatchedHashes?: string[];
 } {
   const absRoot = path.resolve(rootFile);
   const store = loadTranslationStore(dataDir, absRoot);
@@ -1026,6 +1763,96 @@ export function saveTranslations(
   store.targetLanguage = lang;
   const bucket = getLangBucket(store, lang);
   const now = Date.now();
+
+  const blocks = extractProjectBlocks(absRoot);
+  const activeHashes = new Set<string>(blocks.map((b) => b.hash));
+  const prevSnapshots = bucket.fileSnapshots ?? {};
+
+  // Identify previous snapshot hashes replaced by newly saved blocks (before updating bucket.byHash)
+  const savedHashSet = new Set<string>();
+  const savedHashes: string[] = [];
+  for (const item of items) {
+    const h = item.hash?.trim();
+    const text = item.translation?.trim();
+    if (!h || !text) continue;
+    savedHashSet.add(h);
+    savedHashes.push(h);
+  }
+
+  const blocksByFile = new Map<string, TexParagraphBlock[]>();
+  for (const b of blocks) {
+    const list = blocksByFile.get(b.relFile) ?? [];
+    list.push(b);
+    blocksByFile.set(b.relFile, list);
+  }
+
+  const replacedSnapHashesByFile = new Map<string, Set<string>>();
+  for (const [relFile, fBlocks] of blocksByFile.entries()) {
+    const claimedPrev = new Set<string>();
+    const newlySavedIndices: number[] = [];
+    for (let bi = 0; bi < fBlocks.length; bi++) {
+      const b = fBlocks[bi];
+      if (bucket.byHash[b.hash]?.text && !savedHashSet.has(b.hash)) {
+        claimedPrev.add(b.hash);
+      } else if (savedHashSet.has(b.hash)) {
+        newlySavedIndices.push(bi);
+      }
+    }
+    if (newlySavedIndices.length === 0) continue;
+
+    const unclaimedPrev = (prevSnapshots[relFile] ?? []).filter((s) => !claimedPrev.has(s.hash));
+    const matchedPrevIdx = new Set<number>();
+    const replacedSet = new Set<string>();
+    const unmatchedSavedIndices: number[] = [];
+
+    // 2a: Similarity match for edited blocks being re-saved
+    for (const bi of newlySavedIndices) {
+      const bTokens = extractContentTokens(fBlocks[bi].sourceTex);
+      let bestPrevIdx = -1;
+      let bestScore = 0;
+      let bestJaccard = 0;
+      let bestContainment = 0;
+      for (let pIdx = 0; pIdx < unclaimedPrev.length; pIdx++) {
+        if (matchedPrevIdx.has(pIdx)) continue;
+        const sim = computeTokenSimilarity(bTokens, unclaimedPrev[pIdx].tokens ?? []);
+        const score = Math.max(sim.jaccard, sim.containment * 0.85);
+        if (score > bestScore) {
+          bestScore = score;
+          bestPrevIdx = pIdx;
+          bestJaccard = sim.jaccard;
+          bestContainment = sim.containment;
+        }
+      }
+      if (bestPrevIdx >= 0 && (bestJaccard >= 0.25 || bestContainment >= 0.4)) {
+        matchedPrevIdx.add(bestPrevIdx);
+        replacedSet.add(unclaimedPrev[bestPrevIdx].hash);
+      } else {
+        unmatchedSavedIndices.push(bi);
+      }
+    }
+
+    // 2b: Position match for rewritten blocks being re-saved
+    const denom = Math.max(1, fBlocks.length - 1);
+    const available = new Set<number>(unmatchedSavedIndices);
+    for (let pIdx = 0; pIdx < unclaimedPrev.length; pIdx++) {
+      if (matchedPrevIdx.has(pIdx) || available.size === 0) continue;
+      const targetPos = unclaimedPrev[pIdx].relPos ?? 0.5;
+      let bestBi = -1;
+      let bestDist = Infinity;
+      for (const bi of available) {
+        const dist = Math.abs(bi / denom - targetPos);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestBi = bi;
+        }
+      }
+      if (bestBi >= 0) {
+        available.delete(bestBi);
+        replacedSet.add(unclaimedPrev[pIdx].hash);
+      }
+    }
+    replacedSnapHashesByFile.set(relFile, replacedSet);
+  }
 
   let saved = 0;
   for (const item of items) {
@@ -1042,23 +1869,13 @@ export function saveTranslations(
     saved++;
   }
 
-  // Refresh per-file snapshots from currently synced blocks, preserving unclaimed snapshots ONLY if stale blocks remain in that file
-  const blocks = extractProjectBlocks(absRoot);
-  const activeHashes = new Set<string>(blocks.map((b) => b.hash));
-  const prevSnapshots = bucket.fileSnapshots ?? {};
+  // Refresh per-file snapshots from currently synced blocks, preserving unclaimed snapshots ONLY if stale blocks remain and excluding replaced hashes
   const nextSnapshots: Record<string, StoredFileBlockSnapshot[]> = {};
-  const blocksByFile = new Map<string, TexParagraphBlock[]>();
-
-  for (const b of blocks) {
-    const list = blocksByFile.get(b.relFile) ?? [];
-    list.push(b);
-    blocksByFile.set(b.relFile, list);
-  }
-
   for (const [relFile, fBlocks] of blocksByFile.entries()) {
     const syncedSnaps: StoredFileBlockSnapshot[] = [];
     let unmatchedCount = 0;
     const claimed = new Set<string>();
+    const replacedSet = replacedSnapHashesByFile.get(relFile) ?? new Set<string>();
 
     const denom = Math.max(1, fBlocks.length - 1);
     for (let bi = 0; bi < fBlocks.length; bi++) {
@@ -1083,7 +1900,9 @@ export function saveTranslations(
     }
 
     if (unmatchedCount > 0) {
-      const stillNeeded = (prevSnapshots[relFile] ?? []).filter((s) => !claimed.has(s.hash));
+      const stillNeeded = (prevSnapshots[relFile] ?? []).filter(
+        (s) => !claimed.has(s.hash) && !replacedSet.has(s.hash)
+      );
       nextSnapshots[relFile] = [...syncedSnaps, ...stillNeeded];
     } else {
       nextSnapshots[relFile] = syncedSnaps;
@@ -1095,6 +1914,7 @@ export function saveTranslations(
 
   saveTranslationStore(dataDir, store);
   const updated = buildTranslationState(dataDir, absRoot, pdfPath, lang);
+  const unmatchedHashes = savedHashes.filter((h) => !activeHashes.has(h));
 
   return {
     rootFile: absRoot,
@@ -1104,5 +1924,6 @@ export function saveTranslations(
     remainingMissing: updated.summary.missing,
     totalSynced: updated.summary.synced,
     revision: updated.revision,
+    ...(unmatchedHashes.length > 0 ? { unmatchedHashes } : {}),
   };
 }

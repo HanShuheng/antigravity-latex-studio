@@ -1475,6 +1475,29 @@ body.mod-key-held .textLayer :is(span, br) {
 
 .comment-drawer-row.is-sent {
   border-left: 3px solid var(--comment-sent);
+  opacity: 0.88;
+}
+
+.comments-history-section {
+  margin-top: 6px;
+  border-top: 1px dashed var(--border-primary);
+  padding-top: 4px;
+}
+
+.comments-history-summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 2px 4px;
+  user-select: none;
+}
+
+.comments-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
 }
 
 .comment-drawer-main {
@@ -1907,6 +1930,21 @@ body.mod-key-held .textLayer :is(span, br) {
   display: none !important;
 }
 
+/* Two-column fallback keeps uncut canvas + textLayer aligned while showing footer below */
+.pdf-page-wrapper.has-twocol-trans {
+  contain: none;
+  height: auto !important;
+  overflow: visible;
+}
+
+.pdf-page-wrapper.has-twocol-trans > canvas,
+.pdf-page-wrapper.has-twocol-trans > .textLayer,
+.pdf-page-wrapper.has-twocol-trans > .synctex-highlight-layer,
+.pdf-page-wrapper.has-twocol-trans > .comment-annotation-layer {
+  height: var(--pdf-page-height, auto) !important;
+  bottom: auto !important;
+}
+
 .pdf-interlinear-host {
   display: flex;
   flex-direction: column;
@@ -1973,7 +2011,7 @@ body.mod-key-held .textLayer :is(span, br) {
   border-radius: 0 5px 5px 0;
   color: #1e293b;
   font-family: var(--font-ui);
-  font-size: 12px;
+  font-size: clamp(11px, calc(10.8px * var(--pdf-scale, 1)), 15.5px);
   line-height: 1.65;
   text-align: left;
   user-select: text;
@@ -2115,6 +2153,22 @@ body.mod-key-held .textLayer :is(span, br) {
   font-style: italic;
   color: #0f172a;
   padding: 0 1px;
+}
+
+.math-overline {
+  text-decoration: overline;
+  text-decoration-thickness: 1px;
+}
+
+.pdf-trans-ref {
+  font-weight: 600;
+  color: #1d4ed8;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-trans-cite {
+  color: #0f766e;
+  font-variant-numeric: tabular-nums;
 }
 
 .pdf-trans-missing-row {

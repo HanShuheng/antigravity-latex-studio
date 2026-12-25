@@ -355,6 +355,195 @@ try {
       arguments: { tex_file: tempTex, target_language: "简体中文", scope: "stale_only" },
     });
     assert.equal(staleOnly.structuredContent?.tasks?.length, 2, "stale_only must return P1' and P3' only");
+
+    // 12. Regression: syncing edited block 1 while block 2 is missing must NOT misclassify block 2 as stale/rewritten
+    const sA = "First original sentence about routing algorithms in parallel systems.";
+    const sB = "Second original sentence about graph connectivity and diameter bounds.";
+    fs.writeFileSync(
+      tempTex,
+      ["\\documentclass{article}", "\\begin{document}", sA, "", sB, "\\end{document}"].join("\n"),
+      "utf8"
+    );
+    const regInit = await rpc("tools/call", {
+      name: "latex_get_translation_tasks",
+      arguments: { tex_file: tempTex, target_language: "EnglishReg", scope: "all" },
+    });
+    assert.equal(regInit.structuredContent?.tasks?.length, 2);
+    await rpc("tools/call", {
+      name: "latex_save_translations",
+      arguments: {
+        tex_file: tempTex,
+        target_language: "EnglishReg",
+        items: [
+          { hash: regInit.structuredContent.tasks[0].hash, translation: "Trans A" },
+          { hash: regInit.structuredContent.tasks[1].hash, translation: "Trans B" },
+        ],
+      },
+    });
+    // Edit sA slightly AND insert brand new sNew
+    const sAEdit = "First updated sentence about routing algorithms in parallel systems.";
+    const sNew = "Brand new unrelated paragraph inserted at the end discussing cache coherence.";
+    fs.writeFileSync(
+      tempTex,
+      ["\\documentclass{article}", "\\begin{document}", sAEdit, "", sB, "", sNew, "\\end{document}"].join("\n"),
+      "utf8"
+    );
+    const regTasks = await rpc("tools/call", {
+      name: "latex_get_translation_tasks",
+      arguments: { tex_file: tempTex, target_language: "EnglishReg", scope: "stale_only" },
+    });
+    assert.equal(regTasks.structuredContent?.tasks?.length, 1);
+    const savedEdited = await rpc("tools/call", {
+      name: "latex_save_translations",
+      arguments: {
+        tex_file: tempTex,
+        target_language: "EnglishReg",
+        items: [
+          { hash: regTasks.structuredContent.tasks[0].hash, translation: "Trans A updated" },
+          { hash: "deadbeefdeadbeef", translation: "Ghost" },
+        ],
+      },
+    });
+    assert.deepEqual(
+      savedEdited.structuredContent?.unmatchedHashes,
+      ["deadbeefdeadbeef"],
+      "saveTranslations must report unmatched hashes"
+    );
+    const afterRegSave = await rpc("tools/call", {
+      name: "app_get_translations",
+      arguments: { root_file: tempTex, target_language: "EnglishReg" },
+    });
+    assert.equal(afterRegSave.structuredContent?.summary?.synced, 2);
+    assert.equal(afterRegSave.structuredContent?.summary?.stale, 0, "Replaced snapshot must not flag sNew as stale/rewritten");
+    assert.equal(afterRegSave.structuredContent?.summary?.missing, 1, "Newly inserted sNew must stay missing");
+
+    // 13. Fine-grained LaTeX parser, .aux ref/cite resolution & preamble macro extraction
+    const richTex = path.join(tempTexDir, "rich.tex");
+    const richAux = path.join(tempTexDir, "rich.aux");
+    fs.writeFileSync(
+      richAux,
+      [
+        "\\newlabel{thm:main}{{4.2}{5}{Main Theorem}{theorem.4}{}}",
+        "\\newlabel{eq:bound}{{3}{4}{Bound}{equation.3}{}}",
+        "\\newlabel{sec:intro@cref}{{[section][1][]1}{[1][1][]1}{}{}{}}",
+        "\\bibcite{fan2024}{17}",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      richTex,
+      [
+        "\\documentclass{article}",
+        "\\newcommand{\\HH}{\\mathit{HH}}",
+        "\\DeclareMathOperator{\\dist}{dist}",
+        "\\begin{document}",
+        "\\newcommand{\\SectionFigure}[1]{%",
+        "  \\begin{adjustbox}{max width=\\linewidth}%",
+        "    \\subfile{figures/#1.tex}%",
+        "  \\end{adjustbox}}",
+        "\\clubpenalty=5000",
+        "\\section{Introduction to",
+        "Half Hypercubes}",
+        "\\begin{lemma}[Routing Bound \\cite[Thm.~2]{fan2024}]",
+        "Every pair in $\\HH_n$ satisfies Theorem~\\ref{thm:main} and \\eqref{eq:bound}.",
+        "\\end{lemma}",
+        "\\begin{theorem} Single-line theorem statement with clear prose. \\end{theorem}",
+        "\\begin{proof}",
+        "We consider the display formula below.",
+        "\\[",
+        "B(v)=\\begin{cases}",
+        "v_m\\cdots v_2, & \\text{if } n \\text{ is odd},\\\\",
+        "v_m\\cdots v_1, & \\text{if } n \\text{ is even},",
+        "\\end{cases}",
+        "\\]",
+        "This completes the proof cleanly. \\end{proof}",
+        "\\begin{algorithm2e}[!tbp]",
+        "\\small",
+        "\\caption{Construction for Case~II, $\\mathsf{Case\\mbox{-}II}(s,T)$.}",
+        "\\KwIn{$n\\ge 6$, $s\\in V(\\HH_n)$}",
+        "\\KwOut{$m+1$ disjoint paths}",
+        "Compute routing table in cluster $C_S$ and return.",
+        "\\end{algorithm2e}",
+        "\\end{document}",
+      ].join("\n"),
+      "utf8"
+    );
+    const richState = await rpc("tools/call", {
+      name: "app_get_translations",
+      arguments: { root_file: richTex },
+    });
+    const rsc = richState.structuredContent;
+    assert.equal(rsc?.labelMap?.["thm:main"], "4.2", ".aux labelMap must parse thm:main");
+    assert.equal(rsc?.labelMap?.["eq:bound"], "3", ".aux labelMap must parse eq:bound");
+    assert.equal(rsc?.labelMap?.["sec:intro"], "1", ".aux @cref fallback must populate sec:intro");
+    assert.equal(rsc?.citeMap?.["fan2024"], "17", ".aux citeMap must parse fan2024");
+    assert.equal(rsc?.macros?.["HH"], "\\mathit{HH}", "preamble macro HH must be extracted");
+    assert.equal(rsc?.macros?.["dist"], "\\operatorname{dist}", "DeclareMathOperator dist must be extracted");
+
+    const rBlocks = rsc?.blocks ?? [];
+    assert.ok(rBlocks.some((b) => b.kind === "heading" && b.sourceTex.includes("Half Hypercubes")), "Multi-line section heading must be extracted");
+    assert.ok(rBlocks.some((b) => b.kind === "caption" && b.sourceTex.includes("Construction for Case~II")), "algorithm2e caption must be extracted");
+    assert.ok(rBlocks.some((b) => b.envContext === "theorem" && b.sourceTex.includes("Single-line theorem")), "Single-line theorem must be extracted with envContext");
+    assert.ok(rBlocks.some((b) => b.envContext === "proof" && b.sourceTex.includes("This completes the proof")), "Prose before \\end{proof} must be extracted");
+    assert.ok(rBlocks.some((b) => b.envContext === "lemma" && b.sourceTex.includes("satisfies Theorem")), "Lemma body with nested \\cite optional arg must be extracted");
+    for (const b of rBlocks) {
+      assert.ok(
+        !/\\begin\{(algorithm2e|adjustbox|cases|aligned)\}|\\KwIn|\\KwOut|\\clubpenalty/.test(b.sourceTex),
+        `Leaked raw TeX into block: ${b.sourceTex}`
+      );
+    }
+
+    // 14. Unit tests for parseLatexOutput file-stack tracking & checkTectonicSuitability
+    const helperOut = path.join(tempTexDir, "tex_engine_unit.mjs");
+    const { execFileSync } = await import("node:child_process");
+    execFileSync(
+      path.join(repoRoot, "node_modules", ".bin", "esbuild"),
+      [
+        path.join(repoRoot, "src", "server", "tex_engine.ts"),
+        "--bundle",
+        "--platform=node",
+        "--format=esm",
+        "--target=node20",
+        `--outfile=${helperOut}`,
+      ],
+      { cwd: repoRoot }
+    );
+    const texEngineMod = await import(`file://${helperOut}`);
+    const subDir = path.join(tempTexDir, "sec");
+    fs.mkdirSync(subDir, { recursive: true });
+    const unitRoot = path.join(tempTexDir, "unit_main.tex");
+    const unitSub = path.join(subDir, "chap.tex");
+    fs.writeFileSync(unitRoot, "\\documentclass{article}\n\\begin{document}\n\\input{sec/chap}\n\\end{document}\n", "utf8");
+    fs.writeFileSync(unitSub, "Hello world\n", "utf8");
+    const fakeLog = [
+      `(${unitRoot}`,
+      `(./sec/chap.tex`,
+      "LaTeX Warning: Reference `thm:foo' on page 2 undefined",
+      "               on input line 42.",
+      "Overfull \\hbox (12.5pt too wide) in paragraph at lines 50--52",
+      ")",
+      ")",
+    ].join("\n");
+    const parsedLog = texEngineMod.parseLatexOutput(fakeLog, unitRoot);
+    assert.equal(parsedLog.warnings.length, 2, "Expected 2 warnings (joined multiline + overfull)");
+    assert.equal(parsedLog.warnings[0].file, unitSub, "Wrapped LaTeX Warning must attribute to sec/chap.tex");
+    assert.equal(parsedLog.warnings[0].line, 42, "Wrapped LaTeX Warning must extract input line 42");
+    assert.equal(parsedLog.warnings[1].file, unitSub, "Overfull hbox must attribute to sec/chap.tex");
+
+    const suitSimple = texEngineMod.checkTectonicSuitability(unitRoot);
+    assert.equal(suitSimple.suitable, true, "Simple document must be Tectonic-suitable");
+
+    const mintedRoot = path.join(tempTexDir, "minted.tex");
+    fs.writeFileSync(mintedRoot, "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}Hi\\end{document}\n", "utf8");
+    assert.equal(texEngineMod.checkTectonicSuitability(mintedRoot).suitable, false, "minted must be unsuitable for Tectonic");
+
+    const bibRoot = path.join(tempTexDir, "bib.tex");
+    fs.writeFileSync(bibRoot, "\\documentclass{article}\n\\begin{document}\\bibliography{refs}\\end{document}\n", "utf8");
+    assert.equal(texEngineMod.checkTectonicSuitability(bibRoot).suitable, false, "\\bibliography must be unsuitable for Tectonic");
+
+    const progRoot = path.join(tempTexDir, "prog.tex");
+    fs.writeFileSync(progRoot, "% !TEX program = xelatex\n\\documentclass{article}\n\\begin{document}Hi\\end{document}\n", "utf8");
+    assert.equal(texEngineMod.checkTectonicSuitability(progRoot).suitable, false, "Explicit % !TEX program = xelatex must be unsuitable for Tectonic");
   } finally {
     fs.rmSync(tempTexDir, { recursive: true, force: true });
   }
